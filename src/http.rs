@@ -73,7 +73,7 @@ impl Client {
         if let Some(parent) = path.as_ref().parent() {
             compio::fs::create_dir_all(parent).await?;
         }
-        compio::fs::write(path.as_ref(), buf).await.0?;
+        crate::utils::write_private(path.as_ref(), &buf)?;
         Ok(())
     }
 
