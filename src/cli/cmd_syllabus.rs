@@ -23,7 +23,7 @@ enum SyllabusCommands {
     /// 启动自动补退选程序
     #[cfg(feature = "autoelect")]
     Launch {
-        /// 等待间隔（秒）默认为 5s
+        /// 每轮查询之间的等待间隔（秒）
         #[arg(short = 't', long, default_value = "15")]
         interval: u64,
     },
@@ -226,7 +226,7 @@ pub async fn launch_autoelective(
     ctx: &CommandCtx<'_>,
     interval: u64,
     dual: Option<DualDegree>,
-) -> anyhow::Result<std::convert::Infallible> {
+) -> anyhow::Result<()> {
     let sp = ctx.spinner();
 
     sp.set_message("reading config...");
@@ -249,7 +249,67 @@ pub async fn launch_autoelective(
 
     let sy_ctor = || c.syllabus(&cfg.username, &cfg.password, dual.clone());
 
-    Ok(autoelective_loop(sy_ctor, interval, ttshitu, items, cfg.bark.as_ref()).await)
+    autoelective_loop(sy_ctor, interval, ttshitu, items, cfg.bark.as_ref()).await
+}
+
+/// 发送 Bark 通知（可选），失败只打 warn
+#[cfg(feature = "autoelect")]
+async fn notify(
+    #[allow(unused)] bark_cfg: Option<&config::BarkConfig>,
+    #[allow(unused)] title: &str,
+    #[allow(unused)] body: &str,
+) {
+    #[cfg(feature = "bark")]
+    if let Some(bark) = bark_cfg
+        && let Err(e) = super::cmd_bark::send_bark_notification(&bark.token, title, body).await
+    {
+        log::warn!("Bark 通知发送失败: {e}");
+    }
+}
+
+/// 重试也不会好转的错误（见 [`is_persistent_error`]）连续出现这么多次
+/// （期间没有完成过一轮查询）后退出，避免无限重新登录触发 IAAA 限频
+#[cfg(feature = "autoelect")]
+const MAX_CONSECUTIVE_FAILURES: usize = 3;
+
+/// 其它错误（断网、超时、选课网繁忙等）重试时的最长等待（秒）
+#[cfg(feature = "autoelect")]
+const MAX_RETRY_DELAY: u64 = 300;
+
+/// 要补选的课程在补退选列表中找不到
+#[cfg(feature = "autoelect")]
+#[derive(Debug)]
+struct CourseNotFound(String);
+
+#[cfg(feature = "autoelect")]
+impl std::fmt::Display for CourseNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "课程 {} 在补退选列表中未找到", self.0)
+    }
+}
+
+#[cfg(feature = "autoelect")]
+impl std::error::Error for CourseNotFound {}
+
+/// 重试也不会好转的错误：IAAA 拒绝登录（限频、密码错误等）、课程在补退选列表中
+/// 找不到、验证码连续识别错误（TT 识图按次计费）。其余错误视为暂时性的。
+#[cfg(feature = "autoelect")]
+fn is_persistent_error(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.is::<crate::api::low_level::iaaa::OAuthLoginError>()
+            || c.is::<CourseNotFound>()
+            || c.is::<crate::api::syllabus::CaptchaRetriesExhausted>()
+    })
+}
+
+/// 第 `streak` 次连续出现暂时性错误后的等待时间：从 `interval` 起每次加倍，
+/// 最长 [`MAX_RETRY_DELAY`]（`interval` 本身更长时按 `interval`）
+#[cfg(feature = "autoelect")]
+fn retry_delay(interval: u64, streak: u32) -> u64 {
+    let factor = 1u64 << streak.saturating_sub(1).min(16);
+    interval
+        .saturating_mul(factor)
+        .min(MAX_RETRY_DELAY.max(interval))
 }
 
 #[cfg(feature = "autoelect")]
@@ -257,152 +317,196 @@ async fn autoelective_loop<R: Future<Output = anyhow::Result<Syllabus>>>(
     sy_ctor: impl Fn() -> R,
     interval: u64,
     ttshitu: &config::TTShiTuConfig,
-    items: Vec<config::SupplementCourseConfig>,
+    mut items: Vec<config::SupplementCourseConfig>,
     bark_cfg: Option<&config::BarkConfig>,
-) -> std::convert::Infallible {
+) -> anyhow::Result<()> {
+    /// 查询并尝试补选 `items` 中的课程，已选上的课程从 `items` 中移除（重新登录后不再监控）。
+    /// 全部选上后返回；每完成一轮查询，`rounds` 加一。
     async fn run_loop(
         sy: &Syllabus,
         interval: u64,
         ttshitu: &config::TTShiTuConfig,
-        #[allow(unused)] bark_cfg: Option<&config::BarkConfig>,
-        mut items: Vec<config::SupplementCourseConfig>,
-    ) -> anyhow::Result<std::convert::Infallible> {
-        // Send the course selection start notification (optional)
-        #[cfg(feature = "bark")]
-        if let Some(bark) = bark_cfg
-            && let Err(e) = super::cmd_bark::send_bark_notification(
-                &bark.token,
-                "PKU3B 自动选课",
-                &format!("开始监控 {} 门课程", items.len()),
-            )
-            .await
-        {
-            log::warn!("Bark 通知发送失败: {e}");
-        }
+        bark_cfg: Option<&config::BarkConfig>,
+        items: &mut Vec<config::SupplementCourseConfig>,
+        rounds: &mut usize,
+    ) -> anyhow::Result<()> {
+        notify(
+            bark_cfg,
+            "PKU3B 自动选课",
+            &format!("开始监控 {} 门课程", items.len()),
+        )
+        .await;
 
-        loop {
+        while !items.is_empty() {
             let time = chrono::Local::now();
             println!("\n\n{BL}{B}共 {} 个课程{B:#} {D}{}{D:#}", items.len(), time);
-            let (_, elected) = sy.get_supplements_total_and_elected().await?;
             let mut discards = Vec::new();
 
-            for (cidx, c) in items.iter().enumerate() {
-                if elected
-                    .iter()
-                    .any(|e| e.name == c.name && e.teacher == c.teacher && e.class_id == c.class_id)
-                {
+            let r = async {
+                let (_, elected) = sy.get_supplements_total_and_elected().await?;
+
+                for (cidx, c) in items.iter().enumerate() {
+                    if elected.iter().any(|e| {
+                        e.name == c.name && e.teacher == c.teacher && e.class_id == c.class_id
+                    }) {
+                        println!(
+                            "{D}[{D:#}{}{D}/{D:#}{}{D}]{D:#} {GR}已选上课程 {B}{} {} {}班{B:#}",
+                            cidx + 1,
+                            items.len(),
+                            c.name,
+                            c.teacher,
+                            c.class_id
+                        );
+
+                        notify(
+                            bark_cfg,
+                            "PKU3B 选课成功",
+                            &format!("已成功选上课程: {} {} {}班", c.name, c.teacher, c.class_id),
+                        )
+                        .await;
+
+                        discards.push(cidx);
+                        continue;
+                    }
+
                     println!(
-                        "{D}[{D:#}{}{D}/{D:#}{}{D}]{D:#} {GR}已选上课程 {B}{} {} {}班{B:#}",
+                        "{D}[{D:#}{}{D}/{D:#}{}{D}]{D:#} 查询课程 {B}{} {} {}班{B:#}...",
                         cidx + 1,
                         items.len(),
                         c.name,
                         c.teacher,
                         c.class_id
                     );
+                    let data = sy.get_supplements(c.page_id).await?;
+                    let Some(index) = data.iter().position(|d| {
+                        d.name == c.name && d.teacher == c.teacher && d.class_id == c.class_id
+                    }) else {
+                        return Err(CourseNotFound(format!(
+                            "{} - {} - {}",
+                            c.name, c.teacher, c.class_id
+                        ))
+                        .into());
+                    };
 
-                    // Send a successful course selection notification (optional)
-                    #[cfg(feature = "bark")]
-                    if let Some(bark) = bark_cfg
-                        && let Err(e) = super::cmd_bark::send_bark_notification(
-                            &bark.token,
-                            "PKU3B 选课成功",
-                            &format!("已成功选上课程: {} {} {}班", c.name, c.teacher, c.class_id),
-                        )
-                        .await
-                    {
-                        log::warn!("Bark 通知发送失败: {e}");
+                    let c = &data[index];
+
+                    if !c.is_full()? {
+                        println!("{GR}有名额，正在尝试选课...{GR:#}");
+                        sy.elect(c, ttshitu.username.clone(), ttshitu.password.clone())
+                            .await?;
                     }
-
-                    discards.push(cidx);
-                    continue;
                 }
-
-                println!(
-                    "{D}[{D:#}{}{D}/{D:#}{}{D}]{D:#} 查询课程 {B}{} {} {}班{B:#}...",
-                    cidx + 1,
-                    items.len(),
-                    c.name,
-                    c.teacher,
-                    c.class_id
-                );
-                let data = sy.get_supplements(c.page_id).await?;
-                let Some(index) = data.iter().position(|d| {
-                    d.name == c.name && d.teacher == c.teacher && d.class_id == c.class_id
-                }) else {
-                    anyhow::bail!(
-                        "课程 {} - {} - {} 在补退选列表中未找到",
-                        c.name,
-                        c.teacher,
-                        c.class_id
-                    );
-                };
-
-                let c = &data[index];
-
-                if !c.is_full()? {
-                    println!("{GR}有名额，正在尝试选课...{GR:#}");
-                    sy.elect(c, ttshitu.username.clone(), ttshitu.password.clone())
-                        .await?;
-                }
+                anyhow::Ok(())
             }
+            .await;
 
+            // 即使本轮中途出错，也移除已选上的课程，避免重新登录后重复通知
             discards.sort();
             discards.dedup();
             discards.reverse();
             for i in discards {
                 items.remove(i);
             }
+            r?;
+            *rounds += 1;
 
-            println!("{D}等待 {interval} 秒后继续...{D:#}");
-            compio::time::sleep(std::time::Duration::from_secs(interval)).await;
+            if !items.is_empty() {
+                println!("{D}等待 {interval} 秒后继续...{D:#}");
+                compio::time::sleep(std::time::Duration::from_secs(interval)).await;
+            }
         }
+        Ok(())
     }
 
+    let mut rounds = 0;
+    // 连续的「重试也不会好转」的错误次数，与连续的暂时性错误次数
+    let mut failures = 0;
+    let mut transient_streak = 0;
     loop {
-        let sy = loop {
-            match sy_ctor().await {
-                Ok(sy) => break sy,
-                Err(e) => {
-                    log::error!("登录选课网失败: {e}");
-
-                    // 发送登录失败通知（可选）
-                    #[cfg(feature = "bark")]
-                    if let Some(bark) = bark_cfg
-                        && let Err(bark_err) = super::cmd_bark::send_bark_notification(
-                            &bark.token,
-                            "PKU3B 选课登录失败",
-                            &format!("登录选课网失败，正在重试: {e}"),
-                        )
-                        .await
-                    {
-                        log::warn!("Bark 通知发送失败: {bark_err}");
+        let rounds_before = rounds;
+        let (err, title, body) = match sy_ctor().await {
+            Ok(sy) => {
+                match run_loop(&sy, interval, ttshitu, bark_cfg, &mut items, &mut rounds).await {
+                    Ok(()) => {
+                        println!("{GR}所有课程均已选上，自动选课结束{GR:#}");
+                        notify(bark_cfg, "PKU3B 自动选课结束", "所有课程均已选上").await;
+                        return Ok(());
                     }
-
-                    println!("{D}等待 {interval} 秒后继续...{D:#}");
-                    compio::time::sleep(std::time::Duration::from_secs(interval)).await;
+                    Err(e) => {
+                        log::error!("自动选课循环异常: {e}");
+                        let body = format!("选课循环出现异常，正在重新登录: {e}");
+                        (e, "PKU3B 选课循环中断", body)
+                    }
                 }
+            }
+            Err(e) => {
+                log::error!("登录选课网失败: {e}");
+                let body = format!("登录选课网失败，正在重试: {e}");
+                (e, "PKU3B 选课登录失败", body)
             }
         };
 
-        let Err(e) = run_loop(&sy, interval, ttshitu, bark_cfg, items.clone()).await;
-
-        log::error!("自动选课循环异常: {e}");
-        log::warn!("正在重新登录...");
-
-        // 发送选课循环异常通知（可选）
-        #[cfg(feature = "bark")]
-        if let Some(bark) = bark_cfg
-            && let Err(bark_err) = super::cmd_bark::send_bark_notification(
-                &bark.token,
-                "PKU3B 选课循环中断",
-                &format!("选课循环出现异常，正在重新登录: {e}"),
-            )
-            .await
-        {
-            log::warn!("Bark 通知发送失败: {bark_err}");
+        if rounds > rounds_before {
+            failures = 0;
+            transient_streak = 0;
         }
+        let delay = if is_persistent_error(&err) {
+            failures += 1;
+            if failures >= MAX_CONSECUTIVE_FAILURES {
+                let msg = format!("连续 {failures} 次出错，自动选课已退出");
+                notify(bark_cfg, "PKU3B 自动选课退出", &format!("{msg}: {err}")).await;
+                return Err(err.context(msg));
+            }
+            interval
+        } else {
+            // 断网、超时等暂时性错误不计入退出次数，逐次延长等待
+            transient_streak += 1;
+            retry_delay(interval, transient_streak)
+        };
 
-        println!("{D}等待 {interval} 秒后继续...{D:#}");
-        compio::time::sleep(std::time::Duration::from_secs(interval)).await;
+        notify(bark_cfg, title, &body).await;
+        log::warn!("正在重新登录...");
+        println!("{D}等待 {delay} 秒后继续...{D:#}");
+        compio::time::sleep(std::time::Duration::from_secs(delay)).await;
+    }
+}
+
+#[cfg(all(test, feature = "autoelect"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persistent_errors_are_recognized_through_context() {
+        let iaaa = anyhow::Error::new(crate::api::low_level::iaaa::OAuthLoginError {
+            code: "E21".into(),
+            msg: "Too many attempts".into(),
+        })
+        .context("login to syllabus");
+        assert!(is_persistent_error(&iaaa));
+
+        let not_found = anyhow::Error::new(CourseNotFound("课程".into())).context("round");
+        assert!(is_persistent_error(&not_found));
+
+        let captcha = anyhow::Error::new(crate::api::syllabus::CaptchaRetriesExhausted);
+        assert!(is_persistent_error(&captcha));
+    }
+
+    #[test]
+    fn other_errors_are_transient() {
+        let io = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::TimedOut))
+            .context("fetch supplements");
+        assert!(!is_persistent_error(&io));
+        assert!(!is_persistent_error(&anyhow::anyhow!("error status 502")));
+    }
+
+    #[test]
+    fn retry_delay_doubles_up_to_cap() {
+        assert_eq!(retry_delay(15, 1), 15);
+        assert_eq!(retry_delay(15, 2), 30);
+        assert_eq!(retry_delay(15, 5), 240);
+        assert_eq!(retry_delay(15, 6), MAX_RETRY_DELAY);
+        assert_eq!(retry_delay(15, 100), MAX_RETRY_DELAY);
+        // 间隔本身超过上限时按间隔等待
+        assert_eq!(retry_delay(600, 3), 600);
     }
 }

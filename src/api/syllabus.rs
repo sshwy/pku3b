@@ -292,7 +292,7 @@ impl Syllabus {
         Ok(r)
     }
 
-    /// 尝试补选一门课
+    /// 尝试补选一门课。验证码最多识别 [`MAX_CAPTCHA_ATTEMPTS`] 次。
     #[cfg(feature = "autoelect")]
     pub async fn elect(
         &self,
@@ -300,7 +300,7 @@ impl Syllabus {
         ttshitu_username: String,
         ttshitu_password: String,
     ) -> anyhow::Result<bool> {
-        loop {
+        for attempt in 1..=MAX_CAPTCHA_ATTEMPTS {
             let image = self.client.sb_draw_servlet().await?;
             log::trace!("captcha image size: {} bytes", image.len());
 
@@ -324,6 +324,10 @@ impl Syllabus {
             log::trace!("captcha validation response: {r}");
             if r == 2 {
                 break;
+            }
+            // TT 识图按次计费，不能无限重试
+            if attempt == MAX_CAPTCHA_ATTEMPTS {
+                return Err(CaptchaRetriesExhausted.into());
             }
             log::warn!("验证码不正确，正在重试...");
             compio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -386,6 +390,25 @@ impl SyllabusBaseCourseData {
         status_is_full(&self.status)
     }
 }
+
+/// 补选时验证码的最多识别次数
+#[cfg(feature = "autoelect")]
+const MAX_CAPTCHA_ATTEMPTS: usize = 5;
+
+/// 验证码连续 [`MAX_CAPTCHA_ATTEMPTS`] 次不正确
+#[cfg(feature = "autoelect")]
+#[derive(Debug)]
+pub struct CaptchaRetriesExhausted;
+
+#[cfg(feature = "autoelect")]
+impl std::fmt::Display for CaptchaRetriesExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "验证码连续 {MAX_CAPTCHA_ATTEMPTS} 次不正确")
+    }
+}
+
+#[cfg(feature = "autoelect")]
+impl std::error::Error for CaptchaRetriesExhausted {}
 
 #[cfg(feature = "autoelect")]
 fn status_is_full(status: &str) -> anyhow::Result<bool> {
