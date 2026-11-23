@@ -334,6 +334,6 @@ pub async fn write_cfg(path: impl AsRef<std::path::Path>, cfg: &Config) -> anyho
     };
 
     let content = toml::to_string(&cfg_to_write)?;
-    fs::write(path, content).await.0?;
+    crate::utils::write_private(path, content.as_bytes())?;
     Ok(())
 }

@@ -63,6 +63,34 @@ fn cache_tmp_path(path: &std::path::Path) -> std::path::PathBuf {
     ))
 }
 
+/// Write `data` to `path`. On Unix the file is made readable and writable only by
+/// the current user, since it may hold passwords or session cookies.
+pub fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let mut opts = std::fs::OpenOptions::new();
+    // truncate only after tightening the permissions, so a failure to change them
+    // does not leave an emptied file behind
+    opts.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    // `mode` only applies when the file is created; also tighten files written by
+    // older versions.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+            log::warn!("fail to restrict permissions of {}: {e}", path.display());
+        }
+    }
+    file.set_len(0)?;
+    file.write_all(data)
+}
+
 /// If the cache file exists and is not expired, return the deserialized content.
 /// Otherwise, execute the future, serialize the result to the cache file, and return the result.
 pub async fn with_cache<T, F>(
@@ -165,5 +193,44 @@ mod tests {
         assert_ne!(file("a.b"), file("a_b"));
         assert_ne!(file("a%2Eb"), file("a.b"));
         assert_eq!(file("../x"), "ua-%2E%2E%2Fx.json");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod private_file_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn temp_path(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("pku3b-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(name)
+    }
+
+    fn mode(path: &std::path::Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn write_private_creates_owner_only_file() {
+        let path = temp_path("new");
+        let _ = std::fs::remove_file(&path);
+
+        write_private(&path, b"secret").unwrap();
+
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(std::fs::read(&path).unwrap(), b"secret");
+    }
+
+    #[test]
+    fn write_private_tightens_existing_file() {
+        let path = temp_path("existing");
+        std::fs::write(&path, b"old content that is longer").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        write_private(&path, b"new").unwrap();
+
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
     }
 }
