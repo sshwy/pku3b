@@ -985,6 +985,47 @@ impl Course {
     }
 }
 
+/// 从一批内容页中收集新内容，并把其中带链接的内容加入 `probe_ids`。
+///
+/// 某一页加载失败不影响同批其它页；返回新内容与加载失败的页 id。
+fn collect_batch(
+    pages: Vec<(String, anyhow::Result<scraper::Html>)>,
+    visited_ids: &mut HashSet<String>,
+    probe_ids: &mut Vec<String>,
+) -> (Vec<CourseContentData>, Vec<String>) {
+    let mut all_contents = Vec::new();
+    let mut failed = Vec::new();
+    for (page_id, dom) in pages {
+        let dom = match dom {
+            Ok(dom) => dom,
+            Err(e) => {
+                log::warn!("fail to load content page {page_id}: {e}");
+                failed.push(page_id);
+                continue;
+            }
+        };
+        let contents = parse_content_list(&dom)
+            .into_iter()
+            // filter out visited ids
+            .filter(|data| visited_ids.insert(data.id.to_owned()))
+            // add the rest new ids to probe_ids
+            .inspect(|data| {
+                log::debug!(
+                    "find new content {:?}, title = {}, kind = {:?}",
+                    data.id,
+                    data.title,
+                    data.kind
+                );
+                if data.has_link {
+                    probe_ids.push(data.id.to_owned())
+                }
+            });
+
+        all_contents.extend(contents);
+    }
+    (all_contents, failed)
+}
+
 pub struct CourseContentStream {
     /// 一次性发射的请求数量
     batch_size: usize,
@@ -992,7 +1033,26 @@ pub struct CourseContentStream {
     course: Arc<CourseMeta>,
     visited_ids: HashSet<String>,
     probe_ids: Vec<String>,
+    /// 加载失败、已经重试过一次的内容页
+    retried_ids: HashSet<String>,
+    /// 重试后仍加载失败的内容页数量
+    num_failed: usize,
 }
+
+/// 部分内容页重试后仍加载失败。`contents` 是已加载的内容，可以照常使用，但不应缓存。
+#[derive(Debug)]
+pub struct IncompleteContents {
+    pub contents: Vec<CourseContentData>,
+    pub num_failed: usize,
+}
+
+impl std::fmt::Display for IncompleteContents {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} 个内容页加载失败，结果可能不完整", self.num_failed)
+    }
+}
+
+impl std::error::Error for IncompleteContents {}
 
 impl CourseContentStream {
     fn new(client: Client, course: Arc<CourseMeta>, probe_ids: Vec<String>) -> Self {
@@ -1005,40 +1065,9 @@ impl CourseContentStream {
             course,
             visited_ids,
             probe_ids,
+            retried_ids: HashSet::new(),
+            num_failed: 0,
         }
-    }
-    async fn try_next_batch(&mut self, ids: &[String]) -> anyhow::Result<Vec<CourseContentData>> {
-        log::debug!("try_next_batch: {ids:?}");
-        let futs = ids
-            .iter()
-            .map(|id| self.client.bb_course_content_page(&self.course.id, id));
-
-        let doms = futures_util::future::join_all(futs).await;
-
-        let mut all_contents = Vec::new();
-        for dom in doms {
-            let dom = dom?;
-            let contents = parse_content_list(&dom)
-                .into_iter()
-                // filter out visited ids
-                .filter(|data| self.visited_ids.insert(data.id.to_owned()))
-                // add the rest new ids to probe_ids
-                .inspect(|data| {
-                    log::debug!(
-                        "find new content {:?}, title = {}, kind = {:?}",
-                        data.id,
-                        data.title,
-                        data.kind
-                    );
-                    if data.has_link {
-                        self.probe_ids.push(data.id.to_owned())
-                    }
-                });
-
-            all_contents.extend(contents);
-        }
-
-        Ok(all_contents)
     }
     pub async fn next_batch(&mut self) -> Option<Vec<CourseContentData>> {
         let ids = self
@@ -1047,13 +1076,29 @@ impl CourseContentStream {
         if ids.is_empty() {
             return None;
         }
-        match self.try_next_batch(&ids).await {
-            Ok(r) => Some(r),
-            Err(e) => {
-                log::warn!("try_next_batch error {ids:?}: {e}");
-                return Box::pin(self.next_batch()).await;
+        log::debug!("next_batch: {ids:?}");
+
+        let futs = ids
+            .iter()
+            .map(|id| self.client.bb_course_content_page(&self.course.id, id));
+        let doms = futures_util::future::join_all(futs).await;
+        let pages = ids.into_iter().zip(doms).collect();
+
+        let (contents, failed) = collect_batch(pages, &mut self.visited_ids, &mut self.probe_ids);
+        for id in failed {
+            if self.retried_ids.insert(id.clone()) {
+                // 放到队首，最后再重试一次
+                self.probe_ids.insert(0, id);
+            } else {
+                log::warn!("give up content page {id} after retry");
+                self.num_failed += 1;
             }
         }
+
+        Some(contents)
+    }
+    pub fn num_failed(&self) -> usize {
+        self.num_failed
     }
     pub fn num_finished(&self) -> usize {
         self.visited_ids.len() - self.probe_ids.len()
@@ -1848,5 +1893,35 @@ mod tests {
             Some("2026-11-25 23:59")
         );
         assert_eq!(at("无截止日期"), None);
+    }
+
+    #[test]
+    fn collect_batch_keeps_other_pages_when_one_fails() {
+        let page = |id: &str, link: bool| {
+            let title = if link {
+                format!(
+                    r#"<a href="/webapps/blackboard/content/listContent.jsp?content_id={id}">{id}</a>"#
+                )
+            } else {
+                id.to_owned()
+            };
+            Ok(scraper::Html::parse_document(&format!(
+                r#"<ul id="content_listContainer"><li><img alt="内容文件夹"><div id="{id}">{title}</div><div></div></li></ul>"#
+            )))
+        };
+        let pages = vec![
+            ("p1".to_owned(), page("c1", false)),
+            ("p2".to_owned(), Err(anyhow::anyhow!("timeout"))),
+            ("p3".to_owned(), page("c2", true)),
+        ];
+        let mut visited = HashSet::from(["p1".to_owned(), "p2".to_owned(), "p3".to_owned()]);
+        let mut probe = Vec::new();
+
+        let (contents, failed) = collect_batch(pages, &mut visited, &mut probe);
+
+        let ids = contents.iter().map(|c| c.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids, ["c1", "c2"]);
+        assert_eq!(failed, ["p2"]);
+        assert_eq!(probe, ["c2"]);
     }
 }

@@ -72,15 +72,31 @@ async fn get_contents(
         }
 
         pb.finish_with_message("done.");
+        if s.num_failed() > 0 {
+            // 不完整的结果不写入缓存
+            return Err(IncompleteContents {
+                contents,
+                num_failed: s.num_failed(),
+            }
+            .into());
+        }
         Ok(contents)
     };
 
-    let data = utils::with_cache(
+    let data = match utils::with_cache(
         &format!("course_contents_of_{}", c.meta().id()),
         c.client().cache_ttl(),
         fut,
     )
-    .await?;
+    .await
+    {
+        Ok(data) => data,
+        Err(e) => {
+            let r = e.downcast::<IncompleteContents>()?;
+            log::warn!("{}: {r}", c.meta().title());
+            r.contents
+        }
+    };
 
     Ok(data.into_iter().map(|data| c.build_content(data)).collect())
 }
