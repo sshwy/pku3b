@@ -276,18 +276,59 @@ async fn command_config(
     Ok(())
 }
 
-async fn command_init(ctx: &CommandCtx<'_>) -> anyhow::Result<()> {
-    let username = inquire::Text::new("输入 PKU IAAA 学号:").prompt()?;
-    let password = inquire::Text::new("输入 PKU IAAA 密码:").prompt()?;
+/// Build the config written by `pku3b init`: only the IAAA credentials change, other
+/// settings (TT 识图, Bark, 补选列表, secret backend) are kept from `existing`.
+fn init_config(
+    existing: Option<config::Config>,
+    username: String,
+    password: String,
+) -> config::Config {
+    match existing {
+        Some(cfg) => config::Config {
+            username,
+            password,
+            ..cfg
+        },
+        None => config::Config {
+            username,
+            password,
+            ttshitu: None,
+            bark: None,
+            secret_backend: config::SecretBackend::Plaintext,
+            auto_supplement: None,
+        },
+    }
+}
 
-    let cfg = config::Config {
-        username,
-        password,
-        ttshitu: None,
-        bark: None,
-        secret_backend: config::SecretBackend::Plaintext,
-        auto_supplement: None,
+async fn command_init(ctx: &CommandCtx<'_>) -> anyhow::Result<()> {
+    let existing = if ctx.config_path.exists() {
+        match config::read_cfg(&ctx.config_path).await {
+            Ok(cfg) => Some(cfg),
+            Err(e) => {
+                // 例如 keyring 未解锁或条目丢失：继续会丢掉 TT 识图、Bark、补选列表等配置
+                use std::io::IsTerminal as _;
+                let msg = format!("读取现有配置失败（{e:#}），继续将重置全部配置");
+                anyhow::ensure!(std::io::stdin().is_terminal(), "{msg}");
+                let confirmed = inquire::Confirm::new(&format!("{msg}，是否继续？"))
+                    .with_default(false)
+                    .prompt()?;
+                if !confirmed {
+                    return Ok(());
+                }
+                None
+            }
+        }
+    } else {
+        None
     };
+
+    let username = inquire::Text::new("输入 PKU IAAA 学号:").prompt()?;
+    let password = inquire::Password::new("输入 PKU IAAA 密码:")
+        .with_custom_confirmation_message("再次输入密码:")
+        .with_custom_confirmation_error_message("两次输入的密码不一致")
+        .prompt()?;
+
+    let cfg = init_config(existing, username, password);
     config::write_cfg(&ctx.config_path, &cfg).await?;
 
     println!("Configuration initialized.");
@@ -394,4 +435,50 @@ pub async fn start(cli: Cli, m: &MultiProgress) -> anyhow::Result<()> {
 #[cfg(feature = "dev")]
 async fn command_debug() -> anyhow::Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn init_config_keeps_other_settings() {
+        let existing = config::Config {
+            username: "old".into(),
+            password: "old-pass".into(),
+            ttshitu: Some(config::TTShiTuConfig {
+                username: "tt".into(),
+                password: "tt-pass".into(),
+            }),
+            bark: Some(config::BarkConfig {
+                token: "bark".into(),
+            }),
+            secret_backend: config::SecretBackend::Keyring,
+            auto_supplement: Some(Vec::new()),
+        };
+
+        let cfg = init_config(Some(existing), "new".into(), "new-pass".into());
+
+        assert_eq!(cfg.username, "new");
+        assert_eq!(cfg.password, "new-pass");
+        assert_eq!(cfg.ttshitu.unwrap().username, "tt");
+        assert_eq!(cfg.bark.unwrap().token, "bark");
+        assert!(matches!(cfg.secret_backend, config::SecretBackend::Keyring));
+        assert!(cfg.auto_supplement.is_some());
+    }
+
+    #[test]
+    fn init_config_without_existing_uses_defaults() {
+        let cfg = init_config(None, "new".into(), "new-pass".into());
+
+        assert_eq!(cfg.username, "new");
+        assert_eq!(cfg.password, "new-pass");
+        assert!(cfg.ttshitu.is_none());
+        assert!(cfg.bark.is_none());
+        assert!(matches!(
+            cfg.secret_backend,
+            config::SecretBackend::Plaintext
+        ));
+        assert!(cfg.auto_supplement.is_none());
+    }
 }

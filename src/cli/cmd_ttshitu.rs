@@ -29,7 +29,10 @@ async fn init(ctx: &CommandCtx<'_>) -> anyhow::Result<()> {
         .context("read config file")?;
 
     let username = inquire::Text::new("输入 TT 识图用户名:").prompt()?;
-    let password = inquire::Text::new("输入 TT 识图密码:").prompt()?;
+    let password = inquire::Password::new("输入 TT 识图密码:")
+        .with_custom_confirmation_message("再次输入密码:")
+        .with_custom_confirmation_error_message("两次输入的密码不一致")
+        .prompt()?;
 
     cfg.ttshitu = Some(config::TTShiTuConfig { username, password });
 
