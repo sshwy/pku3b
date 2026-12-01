@@ -69,8 +69,8 @@ pub fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()>
     use std::io::Write as _;
 
     let mut opts = std::fs::OpenOptions::new();
-    // truncate only after tightening the permissions, so a failure to change them
-    // does not leave an emptied file behind
+    // truncate only after tightening the permissions, so the new content is never
+    // written into a file that other users can read
     opts.write(true).create(true).truncate(false);
     #[cfg(unix)]
     {
