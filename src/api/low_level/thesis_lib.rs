@@ -13,8 +13,6 @@ const THESISLIB_CAS_LOGIN: &str = "https://thesis.lib.pku.edu.cn/md/account/casl
 
 #[derive(serde::Deserialize, Debug)]
 pub struct CasLoginData {
-    #[serde(rename = "login-key")]
-    pub login_key: String,
     pub token: String,
 }
 
