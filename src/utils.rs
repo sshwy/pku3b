@@ -128,11 +128,7 @@ where
     }
 
     let r = fut.await?;
-    fs::create_dir_all(path.parent().unwrap()).await?;
-    let buf = serde_json::to_vec(&r)?;
-    let tmp_path = cache_tmp_path(path);
-    buf_try!(@try fs::write(&tmp_path, buf).await);
-    fs::rename(tmp_path, path).await?;
+    write_atomic(path, serde_json::to_vec(&r)?).await?;
 
     Ok(r)
 }
@@ -188,12 +184,30 @@ async fn write_cache_bytes(
     path: &std::path::Path,
     bytes: bytes::Bytes,
 ) -> anyhow::Result<bytes::Bytes> {
-    fs::create_dir_all(path.parent().unwrap()).await?;
-    let tmp_path = cache_tmp_path(path);
-    buf_try!(@try fs::write(&tmp_path, bytes.clone()).await);
-    fs::rename(tmp_path, path).await?;
+    write_atomic(path, bytes.clone()).await?;
 
     Ok(bytes)
+}
+
+/// Write `data` to a temporary file next to `path` and rename it over `path`, so that
+/// readers never see a partially written file. The temporary file is removed if
+/// either step fails.
+async fn write_atomic<B: compio::buf::IoBuf>(
+    path: &std::path::Path,
+    data: B,
+) -> anyhow::Result<()> {
+    fs::create_dir_all(path.parent().unwrap()).await?;
+    let tmp_path = cache_tmp_path(path);
+    let r = async {
+        buf_try!(@try fs::write(&tmp_path, data).await);
+        fs::rename(&tmp_path, path).await?;
+        anyhow::Ok(())
+    }
+    .await;
+    if r.is_err() {
+        let _ = fs::remove_file(&tmp_path).await;
+    }
+    r
 }
 
 #[cfg(test)]
@@ -215,6 +229,24 @@ mod tests {
         assert_ne!(file("a.b"), file("a_b"));
         assert_ne!(file("a%2Eb"), file("a.b"));
         assert_eq!(file("../x"), "ua-%2E%2E%2Fx.json");
+    }
+
+    #[compio::test]
+    async fn write_atomic_removes_temp_file_when_rename_fails() {
+        let dir = std::env::temp_dir().join(format!("pku3b-atomic-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // a non-empty directory at the target path makes the rename fail
+        let path = dir.join("entry");
+        std::fs::create_dir_all(path.join("occupied")).unwrap();
+
+        assert!(write_atomic(&path, b"data".to_vec()).await.is_err());
+
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(left, ["entry"]);
     }
 }
 
