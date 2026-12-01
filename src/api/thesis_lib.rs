@@ -8,8 +8,6 @@ impl Client {
         let data = c.thesis_lib_login(username, password).await?;
 
         log::info!("logged in to thesis.lib.pku.edu.cn");
-        log::debug!("login key: {}", data.login_key);
-        log::debug!("token: {}", data.token);
 
         Ok(ThesisLib {
             client: self.clone(),
