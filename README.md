@@ -26,6 +26,7 @@ pku3b 是一个由 Rust 实现的小巧 (~10MB) 命令行工具，用于爬取�
 
 - 📋 查看课程作业信息（未完成/全部）
 - 📂 下载课程作业附件
+- 📥 下载本人已提交的作业附件
 - 📤 提交课程作业
 - 📅 查看个人课表
 - 📢 查看课程公告（支持列表与按 ID 查看详情）
@@ -327,6 +328,7 @@ pku3b 支持通过 [Bark](https://apps.apple.com/cn/app/bark-customed-notificati
 - 📋 查看全部作业列表: `pku3b a ls -a`
 - 📂 下载作业附件: `pku3b a down <ID>`: ID 请在作业列表中查看
 - 📂 交互式下载作业附件: `pku3b a down`: ID 请在作业列表中查看
+- 📥 下载本人当前提交中的所有附件: `pku3b a down-sub <ID> -d ./submissions`。用 `pku3b a ls -a` 查找作业 ID，往期作业可加 `--all-term`。同名文件以编号区分。
 - 📤 提交作业: `pku3b a sb <ID> <PATH>`: PATH 为文件路径，可以是各种文件，例如 pdf、zip、txt 等等
 - 📤 一次提交多个文件: `pku3b a sb <ID> <PATH1> <PATH2> ...`: 这些文件会在同一次尝试中一起提交
 - 📤 交互式提交作业: `pku3b a sb`: 会在当前工作目录中寻找要提交的作业，可用空格勾选多个文件
