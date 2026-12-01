@@ -1,9 +1,9 @@
 use super::{Client, Course, CourseMeta};
 use crate::api::low_level;
 use crate::qs;
+use crate::utils::with_cache;
 #[cfg(feature = "video-download")]
-use crate::utils::refresh_cache_bytes;
-use crate::utils::{with_cache, with_cache_bytes};
+use crate::utils::{refresh_cache_bytes, with_cache_bytes};
 use anyhow::Context;
 use cyper::IntoUrl;
 use scraper::Selector;
@@ -388,19 +388,24 @@ impl CourseVideo {
         if let Some(key) = key {
             // sequence number may be used to construct IV
             let seq = (self.pl.media_sequence as usize + index) as u128;
-            bytes = match self.decrypt_segment(key, bytes, seq).await {
-                Ok(bytes) => bytes,
-                Err(e) => {
-                    log::warn!("decrypt segment #{index} failed, downloading it again: {e:#}");
-                    let fresh_bytes =
-                        refresh_cache_bytes(&segment_cache_key, self._download_segment(&seg_url))
-                            .await
-                            .context("refresh segment cache")?;
-                    self.decrypt_segment(key, fresh_bytes, seq)
+            if let Some((uri, iv)) = aes128_params(key, seq)? {
+                let aes_key = self.get_aes128_key(uri).await?;
+                bytes = match decrypt_aes128(&aes_key, &iv, &bytes) {
+                    Ok(bytes) => bytes,
+                    // the cached segment may be truncated or corrupted
+                    Err(e) => {
+                        log::warn!("decrypt segment #{index} failed, downloading it again: {e:#}");
+                        let fresh_bytes = refresh_cache_bytes(
+                            &segment_cache_key,
+                            self._download_segment(&seg_url),
+                        )
                         .await
-                        .context("decrypt refreshed segment data")?
-                }
-            };
+                        .context("refresh segment cache")?;
+                        decrypt_aes128(&aes_key, &iv, &fresh_bytes)
+                            .context("decrypt refreshed segment data")?
+                    }
+                };
+            }
         }
 
         Ok(bytes)
@@ -414,73 +419,66 @@ impl CourseVideo {
         Ok(bytes)
     }
 
+    #[cfg(feature = "video-download")]
     async fn get_aes128_key(&self, url: &str) -> anyhow::Result<[u8; 16]> {
         // fetch aes128 key from uri
-        let r = with_cache_bytes(
-            &format!("CourseVideo::get_aes128_uri_{url}"),
-            self.client.download_artifact_ttl(),
-            async {
-                let r = self.client.get_by_uri(url).await?.bytes().await?;
-                Ok(r)
-            },
-        )
-        .await?
-        .to_vec();
-
-        if r.len() != 16 {
-            anyhow::bail!("key length not 16: {:?}", String::from_utf8(r));
-        }
-
-        // convert to array
-        let mut key = [0; 16];
-        key.copy_from_slice(&r);
-        Ok(key)
-    }
-
-    #[cfg(feature = "video-download")]
-    async fn decrypt_segment(
-        &self,
-        key: &m3u8_rs::Key,
-        bytes: bytes::Bytes,
-        seq: u128,
-    ) -> anyhow::Result<bytes::Bytes> {
-        use aes::cipher::{
-            BlockDecryptMut, KeyIvInit, block_padding::Pkcs7, generic_array::GenericArray,
-        };
-        // ref: https://datatracker.ietf.org/doc/html/rfc8216#section-4.3.2.4
-        match &key.method {
-            // An encryption method of AES-128 signals that Media Segments are
-            // completely encrypted using [AES_128] with a 128-bit key, Cipher
-            // Block Chaining, and PKCS7 padding [RFC5652].  CBC is restarted
-            // on each segment boundary, using either the IV attribute value
-            // or the Media Sequence Number as the IV; see Section 5.2.  The
-            // URI attribute is REQUIRED for this METHOD.
-            m3u8_rs::KeyMethod::AES128 => {
-                let uri = key.uri.as_ref().context("key uri not found")?;
-                let iv = if let Some(iv) = &key.iv {
-                    parse_iv(iv)?
-                } else {
-                    seq
-                }
-                .to_be_bytes();
-
-                let aes_key = self.get_aes128_key(uri).await?;
-
-                let aes_key = GenericArray::from(aes_key);
-                let iv = GenericArray::from(iv);
-
-                let de = cbc::Decryptor::<aes::Aes128>::new(&aes_key, &iv)
-                    .decrypt_padded_vec_mut::<Pkcs7>(&bytes)
-                    .context("decrypt failed")?;
-
-                Ok(de.into())
+        let cache_key = format!("CourseVideo::get_aes128_uri_{url}");
+        let fetch = || async { Ok(self.client.get_by_uri(url).await?.bytes().await?) };
+        let r = with_cache_bytes(&cache_key, self.client.download_artifact_ttl(), fetch()).await?;
+        match parse_aes128_key(&r) {
+            Ok(key) => Ok(key),
+            // the cached key may be truncated or corrupted
+            Err(e) => {
+                log::warn!("{e:#}, downloading the key again");
+                parse_aes128_key(&refresh_cache_bytes(&cache_key, fetch()).await?)
             }
-            // An encryption method of NONE means that Media Segments are not
-            // encrypted.
-            m3u8_rs::KeyMethod::None => Ok(bytes),
-            r => anyhow::bail!("unsupported m3u8 key method: {r:?}"),
         }
     }
+}
+
+/// Read the AES-128 key URI and IV of a segment from its `EXT-X-KEY`, or `None` if the
+/// segment is not encrypted.
+///
+/// ref: https://datatracker.ietf.org/doc/html/rfc8216#section-4.3.2.4
+#[cfg(feature = "video-download")]
+fn aes128_params(key: &m3u8_rs::Key, seq: u128) -> anyhow::Result<Option<(&str, [u8; 16])>> {
+    match &key.method {
+        // An encryption method of AES-128 signals that Media Segments are
+        // completely encrypted using [AES_128] with a 128-bit key, Cipher
+        // Block Chaining, and PKCS7 padding [RFC5652].  CBC is restarted
+        // on each segment boundary, using either the IV attribute value
+        // or the Media Sequence Number as the IV; see Section 5.2.  The
+        // URI attribute is REQUIRED for this METHOD.
+        m3u8_rs::KeyMethod::AES128 => {
+            let uri = key.uri.as_deref().context("key uri not found")?;
+            let iv = if let Some(iv) = &key.iv {
+                parse_iv(iv)?
+            } else {
+                seq
+            };
+            Ok(Some((uri, iv.to_be_bytes())))
+        }
+        // An encryption method of NONE means that Media Segments are not
+        // encrypted.
+        m3u8_rs::KeyMethod::None => Ok(None),
+        r => anyhow::bail!("unsupported m3u8 key method: {r:?}"),
+    }
+}
+
+#[cfg(feature = "video-download")]
+fn parse_aes128_key(bytes: &[u8]) -> anyhow::Result<[u8; 16]> {
+    bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("key length not 16: {:?}", String::from_utf8_lossy(bytes)))
+}
+
+#[cfg(feature = "video-download")]
+fn decrypt_aes128(key: &[u8; 16], iv: &[u8; 16], bytes: &[u8]) -> anyhow::Result<bytes::Bytes> {
+    use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
+    let de = cbc::Decryptor::<aes::Aes128>::new(key.into(), iv.into())
+        .decrypt_padded_vec_mut::<Pkcs7>(bytes)
+        .context("decrypt failed")?;
+    Ok(de.into())
 }
 
 /// 解析 EXT-X-KEY 的 IV 属性（`0x` 或 `0X` 开头的十六进制数）
@@ -543,5 +541,58 @@ mod tests {
             0x0123456789abcdef0123456789abcdef
         );
         assert!(parse_iv("0123").is_err());
+    }
+
+    #[test]
+    #[cfg(feature = "video-download")]
+    fn reads_aes128_params_from_key() {
+        use m3u8_rs::KeyMethod;
+        let key = |method, uri: Option<&str>, iv: Option<&str>| m3u8_rs::Key {
+            method,
+            uri: uri.map(Into::into),
+            iv: iv.map(Into::into),
+            keyformat: None,
+            keyformatversions: None,
+        };
+
+        let none = key(KeyMethod::None, None, None);
+        assert_eq!(aes128_params(&none, 7).unwrap(), None);
+
+        let by_seq = key(KeyMethod::AES128, Some("k"), None);
+        assert_eq!(
+            aes128_params(&by_seq, 7).unwrap(),
+            Some(("k", 7u128.to_be_bytes()))
+        );
+
+        let explicit = key(KeyMethod::AES128, Some("k"), Some("0x01"));
+        assert_eq!(
+            aes128_params(&explicit, 7).unwrap(),
+            Some(("k", 1u128.to_be_bytes()))
+        );
+
+        assert!(aes128_params(&key(KeyMethod::AES128, None, None), 7).is_err());
+        assert!(aes128_params(&key(KeyMethod::SampleAES, Some("k"), None), 7).is_err());
+    }
+
+    #[test]
+    #[cfg(feature = "video-download")]
+    fn requires_16_byte_aes128_key() {
+        assert_eq!(parse_aes128_key(&[7; 16]).unwrap(), [7; 16]);
+        assert!(parse_aes128_key(&[7; 15]).is_err());
+        assert!(parse_aes128_key(b"<html>expired</html>").is_err());
+    }
+
+    #[test]
+    #[cfg(feature = "video-download")]
+    fn decrypts_aes128_segment() {
+        use aes::cipher::{BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
+        let (key, iv) = ([1; 16], [2; 16]);
+        let plain = b"an mpeg-ts segment".to_vec();
+        let enc = cbc::Encryptor::<aes::Aes128>::new(&key.into(), &iv.into())
+            .encrypt_padded_vec_mut::<Pkcs7>(&plain);
+
+        assert_eq!(decrypt_aes128(&key, &iv, &enc).unwrap(), plain);
+        // a truncated (e.g. partially cached) segment fails to decrypt
+        assert!(decrypt_aes128(&key, &iv, &enc[..enc.len() - 1]).is_err());
     }
 }
