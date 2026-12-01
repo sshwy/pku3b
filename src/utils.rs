@@ -53,6 +53,16 @@ pub fn user_agent_data_path(username: &str) -> std::path::PathBuf {
     cache_dir().join(name)
 }
 
+/// 删除旧版本所有账号共用的会话文件 `ua.json`。新版本已不再读取它，但里面可能还有有效的 cookie。
+pub fn remove_legacy_session_file(cache_dir: &std::path::Path) {
+    let path = cache_dir.join("ua.json");
+    match std::fs::remove_file(&path) {
+        Ok(()) => log::info!("removed legacy session file {}", path.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => log::warn!("fail to remove legacy session file {}: {e}", path.display()),
+    }
+}
+
 fn cache_tmp_path(path: &std::path::Path) -> std::path::PathBuf {
     static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -247,6 +257,26 @@ mod tests {
             .collect();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(left, ["entry"]);
+    }
+
+    #[test]
+    fn remove_legacy_session_file_keeps_per_user_sessions() {
+        let dir = std::env::temp_dir().join(format!("pku3b-legacy-ua-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ua.json"), "{}").unwrap();
+        std::fs::write(dir.join("ua-2300012345.json"), "{}").unwrap();
+
+        remove_legacy_session_file(&dir);
+        // 已经删掉时再调用也不出错
+        remove_legacy_session_file(&dir);
+
+        let left = (
+            dir.join("ua.json").exists(),
+            dir.join("ua-2300012345.json").exists(),
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(left, (false, true));
     }
 }
 
