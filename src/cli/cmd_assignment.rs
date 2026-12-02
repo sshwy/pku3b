@@ -45,6 +45,18 @@ enum AssignmentCommands {
         #[arg(long, default_value = "false")]
         all_term: bool,
     },
+    /// 下载本人当前提交中的附件
+    #[command(visible_alias("down-sub"))]
+    DownloadSubmission {
+        /// 作业 ID，可通过 `pku3b assignment list -a` 查看
+        id: String,
+        /// 文件下载目录 (支持相对路径)
+        #[arg(short, long, default_value = ".")]
+        dir: std::path::PathBuf,
+        /// 在所有学期的作业范围中查找
+        #[arg(long)]
+        all_term: bool,
+    },
     /// 提交课程作业
     ///
     /// 如果没有指定作业 ID，则会启用交互式模式，列出所有作业供用户选择
@@ -85,6 +97,9 @@ pub async fn run(cmd: CommandAssignment, ctx: &CommandCtx<'_>) -> anyhow::Result
                 cmd.otp_code,
             )
             .await?
+        }
+        AssignmentCommands::DownloadSubmission { id, dir, all_term } => {
+            download_submission(ctx, &id, &dir, cmd.force, !all_term, cmd.otp_code).await?
         }
         AssignmentCommands::Submit {
             id,
@@ -345,6 +360,78 @@ async fn download_data(
 
     println!("Done.");
     Ok(())
+}
+
+async fn download_submission(
+    ctx: &CommandCtx<'_>,
+    id: &str,
+    dir: &std::path::Path,
+    force: bool,
+    cur_term: bool,
+    otp_code: String,
+) -> anyhow::Result<()> {
+    let courses = load_courses(ctx, force, cur_term, otp_code).await?;
+    // 只按作业 ID 查找，不访问用于创建新尝试的作业上传页面。
+    let assignments = try_join_all(courses.into_iter().map(async |course| {
+        let course = course.get().await?;
+        let pb = ctx
+            .multi
+            .add(pbar::new(0).with_prefix(course.meta().name().to_owned()));
+        let assignments = get_assignments(&course, pb).await?;
+        Ok::<_, anyhow::Error>(
+            assignments
+                .into_iter()
+                .find(|assignment| assignment.id() == id),
+        )
+    }))
+    .await?;
+    let assignment = assignments
+        .into_iter()
+        .flatten()
+        .next()
+        .with_context(|| format!("未找到 ID 为 {id} 的作业"))?;
+
+    let attachments = assignment.submission_attachments().await?;
+    anyhow::ensure!(!attachments.is_empty(), "本次提交没有附件");
+    fs::create_dir_all(dir).await?;
+
+    for (name, url) in attachments {
+        let name = crate::filename::sanitize(&name);
+        let data = assignment
+            .download_submission_attachment(&url)
+            .await
+            .with_context(|| format!("下载提交附件 {name:?}"))?;
+        let path = save_submission_attachment(dir, &name, &data)
+            .with_context(|| format!("保存提交附件 {name:?} 到 {}", dir.display()))?;
+        println!("已下载 {}", path.display());
+    }
+    Ok(())
+}
+
+fn save_submission_attachment(
+    dir: &std::path::Path,
+    name: &str,
+    data: &[u8],
+) -> std::io::Result<std::path::PathBuf> {
+    let mut path = dir.join(name);
+    let mut index = 1;
+    loop {
+        match std::fs::File::create_new(&path) {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(data) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(error);
+                }
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                index += 1;
+                path = dir.join(format!("({index}) {name}"));
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 pub async fn submit(

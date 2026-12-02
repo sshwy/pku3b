@@ -1428,6 +1428,60 @@ impl CourseAssignmentHandle {
 
         Ok(Some(attempt_label))
     }
+
+    /// 获取教学网当前显示的本人提交附件，不缓存尝试或下载链接。
+    pub async fn submission_attachments(&self) -> anyhow::Result<Vec<(String, url::Url)>> {
+        let dom = self
+            .client
+            .bb_course_assignment_viewpage(&self.course.id, &self.content.id)
+            .await?;
+        parse_submission_attachments(&dom)
+    }
+
+    pub async fn download_submission_attachment(
+        &self,
+        url: &url::Url,
+    ) -> anyhow::Result<bytes::Bytes> {
+        let res = self.client.get_by_uri(url.as_str()).await?;
+        anyhow::ensure!(
+            res.status() == http::StatusCode::OK,
+            "submission attachment download failed: {}",
+            res.status()
+        );
+        anyhow::ensure!(
+            res.headers()
+                .contains_key(http::header::CONTENT_DISPOSITION),
+            "教学网未返回提交附件"
+        );
+        Ok(res.bytes().await?)
+    }
+}
+
+fn parse_submission_attachments(dom: &scraper::Html) -> anyhow::Result<Vec<(String, url::Url)>> {
+    let attempt = Selector::parse("h3#currentAttempt_label").unwrap();
+    anyhow::ensure!(
+        dom.select(&attempt).next().is_some(),
+        "未找到本人的提交记录"
+    );
+
+    let origin = url::Url::parse(low_level::blackboard::UPLOAD_ASSIGNMENT)?;
+    let links = Selector::parse("#currentAttempt_submissionList a.dwnldBtn[href]").unwrap();
+    dom.select(&links)
+        .map(|link| {
+            let href = link.value().attr("href").context("提交附件没有下载链接")?;
+            let url = origin.join(href).context("提交附件下载链接无效")?;
+            anyhow::ensure!(
+                url.origin() == origin.origin() && url.path() == "/webapps/assignment/download",
+                "提交附件下载链接不指向教学网作业下载入口"
+            );
+            let name = url
+                .query_pairs()
+                .find(|(key, value)| key == "fileName" && !value.is_empty())
+                .map(|(_, name)| name.into_owned())
+                .context("提交附件下载链接中没有文件名")?;
+            Ok((name, url))
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
@@ -1725,6 +1779,50 @@ fn parse_deadline(d: &str) -> Option<chrono::NaiveDateTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn submission_attachments_use_only_the_current_attempt_download_links() {
+        let dom = scraper::Html::parse_document(
+            r#"
+            <h3 id="currentAttempt_label">尝试 2</h3>
+            <a class="dwnldBtn" href="/webapps/assignment/download?fileName=ignored.zip"></a>
+            <ul id="currentAttempt_submissionList">
+              <li><a class="attachment" href='#'>预览</a>
+                <div class="downloadFile"><a class="dwnldBtn"
+                  href="/webapps/assignment/download?file_id=_1_1&amp;fileName=%E6%8A%A5%E5%91%8A%20v2.pdf"></a></div></li>
+              <li><div class="downloadFile"><a class="dwnldBtn"
+                  href="https://course.pku.edu.cn/webapps/assignment/download?fileName=source.zip"></a></div></li>
+            </ul>
+            "#,
+        );
+        let files = parse_submission_attachments(&dom).unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].0, "报告 v2.pdf");
+        assert_eq!(
+            files[0].1.query(),
+            Some("file_id=_1_1&fileName=%E6%8A%A5%E5%91%8A%20v2.pdf")
+        );
+        assert_eq!(files[1].0, "source.zip");
+    }
+
+    #[test]
+    fn submission_attachments_distinguish_no_attempt_from_text_only() {
+        let upload_form =
+            scraper::Html::parse_document(r#"<form id="uploadAssignmentFormId"></form>"#);
+        assert!(parse_submission_attachments(&upload_form).is_err());
+        let text_only = scraper::Html::parse_document(r#"<h3 id="currentAttempt_label">尝试</h3>"#);
+        assert!(parse_submission_attachments(&text_only).unwrap().is_empty());
+    }
+
+    #[test]
+    fn submission_attachments_reject_links_to_other_sites() {
+        let dom = scraper::Html::parse_document(
+            r#"<h3 id="currentAttempt_label">尝试</h3>
+              <ul id="currentAttempt_submissionList"><li><a class="dwnldBtn"
+                href="//example.com/webapps/assignment/download?fileName=x.zip"></a></li></ul>"#,
+        );
+        assert!(parse_submission_attachments(&dom).is_err());
+    }
 
     #[test]
     fn parse_courses_skips_links_without_course_key() {
