@@ -310,6 +310,31 @@ pub struct CourseVideo {
 }
 
 impl CourseVideo {
+    #[cfg(test)]
+    pub(crate) fn new_for_test(client: Client, pl_url: url::Url, pl_raw: &str) -> Self {
+        let pl_raw = pl_raw.as_bytes().to_vec();
+        let (_, playlist) = m3u8_rs::parse_playlist(&pl_raw).unwrap();
+        let m3u8_rs::Playlist::MediaPlaylist(pl) = playlist else {
+            panic!("test playlist must be a media playlist");
+        };
+        Self {
+            client,
+            course: Arc::new(CourseMeta {
+                id: "test-course".into(),
+                long_title: "Test: Course".into(),
+                is_current: true,
+            }),
+            meta: Arc::new(CourseVideoMeta {
+                title: "Test Video".into(),
+                time: String::new(),
+                url: String::new(),
+            }),
+            pl_raw: pl_raw.into(),
+            pl_url,
+            pl,
+        }
+    }
+
     pub fn course_name(&self) -> &str {
         self.course.name()
     }
