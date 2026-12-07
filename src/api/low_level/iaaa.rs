@@ -51,6 +51,30 @@ fn parse_authen_data(rbody: &str) -> anyhow::Result<AuthenData> {
 
 /// 解析 [`IAAA_OAUTH_LOGIN`] 的响应并返回 token。登录失败（密码错误、令牌错误、
 /// E21 限频等）时响应带 `errors`，此时返回 [`OAuthLoginError`]。
+/// [`IAAA_PUBKEY`] 返回的 RSA 公钥及其版本号
+pub struct PublicKey {
+    pub key: String,
+    /// 登录时作为 `keyVersion` 提交，IAAA 据此选择解密用的私钥
+    pub version: String,
+}
+
+fn parse_public_key(rbody: &str) -> anyhow::Result<PublicKey> {
+    #[derive(serde::Deserialize)]
+    struct Data {
+        success: bool,
+        key: String,
+        #[serde(default)]
+        version: String,
+    }
+
+    let data: Data = serde_json::from_str(rbody)?;
+    anyhow::ensure!(data.success, "get pubkey failed");
+    Ok(PublicKey {
+        key: data.key,
+        version: data.version,
+    })
+}
+
 fn parse_oauth_login(rbody: &str) -> anyhow::Result<String> {
     #[derive(serde::Deserialize, Debug)]
     struct OAuthLoginData {
@@ -82,7 +106,7 @@ impl LowLevelClient {
     ) -> anyhow::Result<String> {
         // 与网页登录页一致（JSEncrypt，RSA PKCS#1 v1.5）：明文密码会被 IAAA 以 E01 拒绝
         let pubkey = self.iaaa_public_key().await?;
-        let password = Self::encrypt_password(&pubkey, password)?;
+        let password = Self::encrypt_password(&pubkey.key, password)?;
         let res = self
             .http_client
             .post(IAAA_OAUTH_LOGIN)?
@@ -90,6 +114,7 @@ impl LowLevelClient {
                 ("appid", appid),
                 ("userName", username),
                 ("password", password.as_str()),
+                ("keyVersion", pubkey.version.as_str()),
                 ("randCode", ""),
                 ("smsCode", ""),
                 ("otpCode", otp_code),
@@ -136,20 +161,10 @@ impl LowLevelClient {
         parse_authen_data(&rbody)
     }
 
-    pub async fn iaaa_public_key(&self) -> anyhow::Result<String> {
+    pub async fn iaaa_public_key(&self) -> anyhow::Result<PublicKey> {
         let res = self.get_by_uri(IAAA_PUBKEY).await?;
         anyhow::ensure!(res.status().is_success(), "error status {}", res.status());
-
-        #[derive(serde::Deserialize)]
-        struct Data {
-            success: bool,
-            key: String,
-        }
-
-        let data: Data = serde_json::from_str(&res.text().await?)?;
-        anyhow::ensure!(data.success, "get pubkey failed");
-
-        Ok(data.key)
+        parse_public_key(&res.text().await?)
     }
 }
 
@@ -186,6 +201,21 @@ mod tests {
     fn parse_oauth_login_rejects_failure_without_errors() {
         let body = r#"{"success":false}"#;
         assert!(parse_oauth_login(body).is_err());
+    }
+
+    #[test]
+    fn parse_public_key_reads_key_version() {
+        // 网页登录把 getPublicKey.do 返回的 version 作为 keyVersion 一起提交，缺了 IAAA 会报 E01
+        let body = r#"{"success":true,"key":"-----BEGIN PUBLIC KEY-----","version":"202612"}"#;
+        let key = parse_public_key(body).unwrap();
+        assert_eq!(key.key, "-----BEGIN PUBLIC KEY-----");
+        assert_eq!(key.version, "202612");
+    }
+
+    #[test]
+    fn parse_public_key_allows_missing_version() {
+        let body = r#"{"success":true,"key":"k"}"#;
+        assert_eq!(parse_public_key(body).unwrap().version, "");
     }
 
     #[test]
