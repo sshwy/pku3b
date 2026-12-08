@@ -2,12 +2,14 @@
 
 本文件由 [git-cliff](https://git-cliff.org) 根据 commit 信息生成（`git cliff -o CHANGELOG.md`），请勿手动编辑。
 
-## [unreleased]
+## [0.17.0] - 2026-12-08
 
 ### 🚀 Features
 
 - *(assignment)* Allow resubmitting already submitted assignments
 - *(assignment)* Submit several files in one attempt
+- *(assignment)* 下载本人已提交的附件
+- *(video)* Download HLS segments in parallel
 
 ### 🐛 Bug Fixes
 
@@ -39,6 +41,7 @@
 - *(video)* Refresh a corrupted cached key, not just the segment
 - *(cli)* Delete the legacy shared session file
 - *(syllabus)* Bound retries in the auto-elective loop
+- *(iaaa)* Send the public key version when logging in
 
 ### 📚 Documentation
 
@@ -47,6 +50,7 @@
 - *(utils)* Correct the reason write_private truncates late
 - Add a contributing guide
 - Add a changelog
+- Generate the changelog with git-cliff
 
 ### ⚡ Performance
 
@@ -56,6 +60,7 @@
 ### ⚙️ Miscellaneous Tasks
 
 - Build, lint and test on every pull request
+- *(version)* Bump to 0.17.0
 
 ## [0.16.2] - 2026-11-17
 
