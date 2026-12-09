@@ -16,9 +16,25 @@ pub fn sanitize(name: &str) -> String {
     let s = s.trim_start().trim_end_matches(['.', ' ']);
     if s.is_empty() {
         "_".to_owned()
+    } else if is_windows_device_name(s) {
+        format!("_{s}")
     } else {
         s.to_owned()
     }
+}
+
+/// Windows 保留的设备名（`CON`、`NUL`、`COM1` 等，不区分大小写、可带扩展名）不能用作文件名
+fn is_windows_device_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end()
+        .to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
 }
 
 #[cfg(test)]
@@ -52,5 +68,9 @@ mod tests {
         assert_eq!(sanitize(".."), "_");
         // Windows 不允许结尾的点和空格
         assert_eq!(sanitize("name. "), "name");
+        assert_eq!(sanitize("con"), "_con");
+        assert_eq!(sanitize("NUL.txt"), "_NUL.txt");
+        assert_eq!(sanitize("com1.tar.gz"), "_com1.tar.gz");
+        assert_eq!(sanitize("console.log"), "console.log");
     }
 }

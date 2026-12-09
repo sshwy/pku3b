@@ -42,7 +42,7 @@ use compio::{
     fs,
     io::{AsyncWrite, AsyncWriteExt},
 };
-use futures_util::{StreamExt, TryStreamExt, future::try_join_all};
+use futures_util::{StreamExt, future::try_join_all};
 use indicatif::MultiProgress;
 use std::io::Write as _;
 use utils::style::*;

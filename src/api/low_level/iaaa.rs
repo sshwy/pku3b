@@ -49,8 +49,6 @@ fn parse_authen_data(rbody: &str) -> anyhow::Result<AuthenData> {
     serde_json::from_str(rbody).context("fail to parse response")
 }
 
-/// 解析 [`IAAA_OAUTH_LOGIN`] 的响应并返回 token。登录失败（密码错误、令牌错误、
-/// E21 限频等）时响应带 `errors`，此时返回 [`OAuthLoginError`]。
 /// [`IAAA_PUBKEY`] 返回的 RSA 公钥及其版本号
 pub struct PublicKey {
     pub key: String,
@@ -75,6 +73,8 @@ fn parse_public_key(rbody: &str) -> anyhow::Result<PublicKey> {
     })
 }
 
+/// 解析 [`IAAA_OAUTH_LOGIN`] 的响应并返回 token。登录失败（密码错误、令牌错误、
+/// E21 限频等）时响应带 `errors`，此时返回 [`OAuthLoginError`]。
 fn parse_oauth_login(rbody: &str) -> anyhow::Result<String> {
     #[derive(serde::Deserialize, Debug)]
     struct OAuthLoginData {
