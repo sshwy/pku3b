@@ -1,4 +1,6 @@
 use anyhow::Context;
+#[cfg(feature = "video-download")]
+use futures_util::TryStreamExt as _;
 
 use super::*;
 

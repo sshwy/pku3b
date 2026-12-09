@@ -470,8 +470,10 @@ pub async fn submit(
                 continue;
             };
             let path = entry.path();
-            if path.is_file() {
-                options.push(path.to_str().unwrap().to_owned());
+            if path.is_file()
+                && let Some(path) = path.to_str()
+            {
+                options.push(path.to_owned());
             }
         }
 
