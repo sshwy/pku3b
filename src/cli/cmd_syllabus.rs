@@ -292,13 +292,15 @@ impl std::fmt::Display for CourseNotFound {
 impl std::error::Error for CourseNotFound {}
 
 /// 重试也不会好转的错误：IAAA 拒绝登录（限频、密码错误等）、课程在补退选列表中
-/// 找不到、验证码连续识别错误（TT 识图按次计费）。其余错误视为暂时性的。
+/// 找不到、验证码连续识别错误（TT 识图按次计费）、TT 识图拒绝请求（账号密码错误、
+/// 余额不足等）。其余错误视为暂时性的。
 #[cfg(feature = "autoelect")]
 fn is_persistent_error(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
         c.is::<crate::api::low_level::iaaa::OAuthLoginError>()
             || c.is::<CourseNotFound>()
             || c.is::<crate::api::syllabus::CaptchaRetriesExhausted>()
+            || c.is::<crate::ttshitu::ApiError>()
     })
 }
 
@@ -489,6 +491,9 @@ mod tests {
 
         let captcha = anyhow::Error::new(crate::api::syllabus::CaptchaRetriesExhausted);
         assert!(is_persistent_error(&captcha));
+
+        let tt = anyhow::Error::new(crate::ttshitu::ApiError("余额不足".into()));
+        assert!(is_persistent_error(&tt));
     }
 
     #[test]

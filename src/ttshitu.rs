@@ -45,6 +45,18 @@ pub async fn recognize(
     parse_response(&res.text().await?)
 }
 
+/// TT 识图接口返回的错误（账号密码错误、余额不足等）
+#[derive(Debug)]
+pub struct ApiError(pub(crate) String);
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "TT 识图返回错误: {}", self.0)
+    }
+}
+
+impl std::error::Error for ApiError {}
+
 /// 解析识别结果。出错时（账号密码错误、余额不足等）`data` 是空串，此时报告 `message`。
 fn parse_response(body: &str) -> anyhow::Result<String> {
     #[derive(serde::Deserialize)]
@@ -54,7 +66,9 @@ fn parse_response(body: &str) -> anyhow::Result<String> {
         message: String,
     }
     let status: Status = serde_json::from_str(body)?;
-    anyhow::ensure!(status.success, "TT 识图返回错误: {}", status.message);
+    if !status.success {
+        return Err(ApiError(status.message).into());
+    }
 
     let res: ResData = serde_json::from_str(body)?;
     Ok(res.data.result)
