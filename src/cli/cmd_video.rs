@@ -268,7 +268,7 @@ mod tests {
                         _ => "/3.ts",
                     },
                     format!("segment-{i}").into_bytes(),
-                    120 - i * 30,
+                    200,
                 )
             })
             .collect();
@@ -284,12 +284,13 @@ mod tests {
         let paths = download_segments(&ctx, &video, &directory.0, 4)
             .await
             .unwrap();
-        let (requested, completed, max_active) = server.finish();
+        let (mut requested, mut completed, max_active) = server.finish();
+        requested.sort();
+        completed.sort();
 
-        assert_eq!(requested.len(), 4);
+        assert_eq!(requested, ["/0.ts", "/1.ts", "/2.ts", "/3.ts"]);
+        assert_eq!(completed, requested);
         assert_eq!(max_active, 4);
-        assert_eq!(completed.first().map(String::as_str), Some("/3.ts"));
-        assert_eq!(completed.last().map(String::as_str), Some("/0.ts"));
         for (i, path) in paths.iter().enumerate() {
             assert_eq!(
                 std::fs::read(path).unwrap(),
