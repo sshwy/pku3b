@@ -77,3 +77,126 @@ jobs:
         with:
           files: |
             ${{ env.ASSET }}
+
+  # Opens a PR on sshwy/homebrew-tools after the macOS release asset is live.
+  # Requires a fine-grained PAT (contents + pull requests on that repo only)
+  # stored as HOMEBREW_GITHUB_API_TOKEN. A user token is required so the tap's
+  # pull_request workflows run; the default GITHUB_TOKEN would not trigger them.
+  bump-homebrew-cask:
+    name: Bump Homebrew cask
+    needs: build-and-upload
+    if: github.ref_type == 'tag'
+    runs-on: macos-latest
+    timeout-minutes: 20
+    concurrency:
+      group: homebrew-cask-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+
+    steps:
+      - name: Bump sshwy/tools/pku3b
+        shell: bash
+        env:
+          HOMEBREW_GITHUB_API_TOKEN: ${{ secrets.HOMEBREW_GITHUB_API_TOKEN }}
+          HOMEBREW_NO_INSTALL_FROM_API: 1
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_ENV_HINTS: 1
+          HOMEBREW_NO_ANALYTICS: 1
+          GIT_TERMINAL_PROMPT: 0
+        run: |
+          if [[ -z "${HOMEBREW_GITHUB_API_TOKEN}" ]]; then
+            echo "Missing secret HOMEBREW_GITHUB_API_TOKEN"
+            exit 1
+          fi
+
+          VERSION="${GITHUB_REF_NAME}"
+          ASSET="pku3b-${VERSION}-aarch64-apple-darwin.tar.gz"
+          TAP_REPO="sshwy/homebrew-tools"
+          BRANCH="bump-pku3b-${VERSION}"
+          PR_TITLE="pku3b ${VERSION}"
+
+          SHA=""
+          for attempt in 1 2 3 4 5 6; do
+            DIGEST="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${VERSION}" \
+              --jq "first(.assets[] | select(.name == \"${ASSET}\" and .state == \"uploaded\") | .digest // empty)")"
+            if [[ "${DIGEST}" == sha256:* ]]; then
+              SHA="${DIGEST#sha256:}"
+              break
+            fi
+            echo "Asset ${ASSET} digest not ready (attempt ${attempt}/6): ${DIGEST:-<missing>}"
+            sleep 10
+          done
+          if [[ ! "${SHA}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Release asset ${ASSET} has no sha256 digest"
+            exit 1
+          fi
+          echo "Using ${ASSET} sha256 ${SHA}"
+
+          cask_body="$(gh api \
+            -H "Accept: application/vnd.github.raw" \
+            "/repos/${TAP_REPO}/contents/Casks/pku3b.rb?ref=main")"
+          current_version=""
+          version_re='^[[:space:]]*version "([^"]+)"'
+          while IFS= read -r line || [[ -n "${line}" ]]; do
+            if [[ "${line}" =~ ${version_re} ]]; then
+              current_version="${BASH_REMATCH[1]}"
+              break
+            fi
+          done <<< "${cask_body}"
+          if [[ -z "${current_version}" ]]; then
+            echo "Could not read version from ${TAP_REPO} Casks/pku3b.rb"
+            exit 1
+          fi
+          if [[ "${current_version}" == "${VERSION}" ]]; then
+            echo "Cask is already at ${VERSION}; skipping."
+            exit 0
+          fi
+
+          open_pr_count="$(gh pr list \
+            --repo "${TAP_REPO}" \
+            --state open \
+            --limit 100 \
+            --json title,headRefName \
+            --jq "[.[] | select(.title == \"${PR_TITLE}\" or .headRefName == \"${BRANCH}\")] | length")"
+          if [[ "${open_pr_count}" != "0" ]]; then
+            echo "An open pull request already bumps pku3b to ${VERSION}; skipping."
+            exit 0
+          fi
+
+          brew tap --force sshwy/tools
+          tap_dir="$(brew --repository sshwy/tools)"
+
+          reset_tap() {
+            git -C "${tap_dir}" fetch origin main
+            git -C "${tap_dir}" checkout -f main
+            git -C "${tap_dir}" reset --hard origin/main
+            git -C "${tap_dir}" clean -fd
+            git -C "${tap_dir}" branch -D "${BRANCH}" 2>/dev/null || true
+          }
+
+          for attempt in 1 2 3; do
+            reset_tap
+            set +e
+            output="$(brew bump-cask-pr \
+              --no-fork \
+              --no-browse \
+              --version="${VERSION}" \
+              --sha256="${SHA}" \
+              sshwy/tools/pku3b 2>&1)"
+            status=$?
+            set -e
+            printf '%s\n' "${output}"
+            if [[ "${status}" -eq 0 ]]; then
+              exit 0
+            fi
+            if [[ "${output}" == *"Duplicate PRs should not be opened"* ]]; then
+              echo "A bump pull request is already open."
+              exit 0
+            fi
+            echo "brew bump-cask-pr failed (attempt ${attempt}/3)."
+            if [[ "${attempt}" -lt 3 ]]; then
+              sleep 15
+            fi
+          done
+          exit 1
