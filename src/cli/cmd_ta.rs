@@ -1,8 +1,9 @@
 use super::*;
 
-use crate::api::blackboard::{AttemptFileInfo, CourseGroup, CourseMembership};
+use crate::api::blackboard::{AttemptRecord, Blackboard, CourseGroup, CourseMembership};
 use anyhow::Context as _;
 use compio::fs;
+use std::collections::HashMap;
 use std::io::Write as _;
 
 #[derive(clap::Args)]
@@ -77,8 +78,8 @@ enum TaHwCommands {
         /// 批改组编号（-s 覆盖此选项）
         #[arg(short, long)]
         group: Option<usize>,
-        /// 只下载指定学生的提交（覆盖 -g）
-        #[arg(short = 's', long, value_name = "USER_ID")]
+        /// 只下载指定学生的提交（覆盖 -g），可填学号或内部 ID（如 _170599_1）
+        #[arg(short = 's', long, value_name = "STUDENT")]
         student: Option<String>,
         /// 下载全部（含已评分），默认仅未评分
         #[arg(short = 'a', long, default_value = "false")]
@@ -86,7 +87,10 @@ enum TaHwCommands {
         /// 下载所有作业的未评分提交（不弹出选择）
         #[arg(long, default_value = "false")]
         all_hw: bool,
-        /// 不重命名文件（默认重命名为 学号_姓名_原始文件名）
+        /// 下载到该目录下的 <作业名> 文件夹中 [默认: ~/Downloads]
+        #[arg(short, long)]
+        dir: Option<std::path::PathBuf>,
+        /// 不按学生分文件夹，所有文件直接放在作业文件夹里
         #[arg(long, default_value = "false")]
         no_rename: bool,
         /// 下载/评分全部历史提交（默认只取最新一次）
@@ -151,6 +155,7 @@ pub async fn run(cmd: CommandTa, ctx: &CommandCtx<'_>) -> anyhow::Result<()> {
                 student,
                 all,
                 all_hw,
+                dir,
                 no_rename,
                 all_attempts,
                 course,
@@ -165,6 +170,7 @@ pub async fn run(cmd: CommandTa, ctx: &CommandCtx<'_>) -> anyhow::Result<()> {
                     student,
                     all,
                     all_hw,
+                    dir,
                     no_rename,
                     all_attempts,
                     course,
@@ -424,6 +430,7 @@ async fn ta_hw_down(
     student: Option<String>,
     all: bool,
     all_hw: bool,
+    dir: Option<std::path::PathBuf>,
     no_rename: bool,
     all_attempts: bool,
     course: Option<String>,
@@ -453,6 +460,11 @@ async fn ta_hw_down(
             .await?
             .into_iter()
             .collect()
+    };
+
+    let student = match student {
+        Some(s) => Some(resolve_student(&b, &s).await?),
+        None => None,
     };
 
     // Resolve assignment
@@ -487,12 +499,13 @@ async fn ta_hw_down(
         vec![resolve_hw(&hw_cols, hw_id)?]
     };
 
-    let dir = dirs::BaseDirs::new()
-        .map(|d| d.home_dir().join("Downloads"))
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    if !dir.exists() {
-        fs::create_dir_all(&dir).await?;
-    }
+    let root = dir.unwrap_or_else(|| {
+        dirs::BaseDirs::new()
+            .map(|d| d.home_dir().join("Downloads"))
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+    });
+    // 内部 ID -> 学生文件夹名
+    let mut student_dirs = HashMap::<String, String>::new();
 
     let mp = pbar::new_spinner_on(ctx.multi);
     sp.finish_and_clear();
@@ -500,6 +513,9 @@ async fn ta_hw_down(
     for hw_col in target_hw {
         log::info!("fetching submissions for {}...", hw_col.name);
         let mut attempts = detail.get_attempts(&hw_col.id).await?;
+        // 在筛选之前编号，这样同一次尝试每次都下载到同一个文件夹
+        let attempt_no = number_attempts(&attempts);
+        let hw_dir = root.join(crate::filename::sanitize(&hw_col.name));
 
         // Filter: student (-s) overrides group
         if let Some(ref sid) = student {
@@ -534,7 +550,7 @@ async fn ta_hw_down(
             hw_col.name,
         )?;
 
-        let mut downloaded = 0usize;
+        let (mut downloaded, mut skipped, mut failed) = (0usize, 0usize, 0usize);
         for (i, attempt) in attempts.iter().enumerate() {
             mp.set_message(format!(
                 "[{}/{}] processing {}...",
@@ -547,68 +563,60 @@ async fn ta_hw_down(
                 Some(m) => m,
                 None => {
                     log::warn!("no membership for user {}", attempt.user_id);
+                    failed += 1;
                     continue;
                 }
             };
 
-            let file_info = b
-                .get_attempt_file_info(&attempt.id, &course_id, &hw_col.id, &membership.id)
+            let file_ids = b
+                .get_attempt_file_ids(&attempt.id, &course_id, &hw_col.id, &membership.id)
                 .await?;
+            if file_ids.is_empty() {
+                log::info!("{}: no file submission", attempt.user_id);
+                continue;
+            }
 
-            let (download_url, original_name) = match file_info {
-                AttemptFileInfo::File {
-                    download_url,
-                    file_name,
-                } => (download_url, file_name),
-                AttemptFileInfo::NoFile => {
-                    log::info!("{}: no file submission", attempt.user_id);
-                    continue;
+            let mut dest_dir = hw_dir.clone();
+            if !no_rename {
+                if !student_dirs.contains_key(&attempt.user_id) {
+                    let name = fetch_student_dir_name(&b, &attempt.user_id).await;
+                    student_dirs.insert(attempt.user_id.clone(), name);
                 }
-            };
-
-            let dest_name = if !no_rename {
-                let user_name = b.get_user_name(&attempt.user_id).await.unwrap_or_default();
-                if user_name.is_empty() {
-                    original_name
-                } else {
-                    format!("{}_{}_{}", user_name, hw_col.name, original_name)
-                }
-            } else {
-                original_name
-            };
-            // 文件名来自学生上传与作业标题
-            let dest_name = crate::filename::sanitize(&dest_name);
-            let dest_path = dir.join(&dest_name);
-
-            mp.set_message(format!(
-                "[{}/{}] downloading {}...",
-                i + 1,
-                total,
-                dest_name
-            ));
-
-            match b.download_attempt_file(&download_url).await {
-                Ok(data) => {
-                    let r = compio::fs::write(&dest_path, data).await;
-                    if let Err(e) = r.0 {
-                        log::error!("failed to write {}: {e}", dest_path.display());
-                    } else {
-                        downloaded += 1;
-                        log::info!("downloaded: {}", dest_path.display());
-                    }
-                }
-                Err(e) => {
-                    log::error!("download failed for {}: {e:#}", attempt.user_id);
+                dest_dir.push(&student_dirs[&attempt.user_id]);
+                if all_attempts {
+                    dest_dir.push(format!("第{}次", attempt_no[&attempt.id]));
                 }
             }
 
-            // Rate limit
-            compio::time::sleep(std::time::Duration::from_secs(1)).await;
+            for file_id in &file_ids {
+                match download_attempt_file(&b, file_id, &attempt.id, &course_id, &dest_dir).await {
+                    Ok(Some(path)) => {
+                        downloaded += 1;
+                        log::info!("downloaded: {}", path.display());
+                    }
+                    Ok(None) => skipped += 1,
+                    Err(e) => {
+                        failed += 1;
+                        log::error!("download failed for {}: {e:#}", attempt.user_id);
+                    }
+                }
+
+                // Rate limit
+                compio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
         }
 
+        let mut summary = format!("下载完成: {downloaded} 个文件");
+        if skipped > 0 {
+            summary += &format!("，跳过 {skipped} 个已下载的");
+        }
+        if failed > 0 {
+            summary += &format!("，{failed} 个失败");
+        }
         writeln!(
             std::io::stdout(),
-            "{D}>{D:#} {GR}下载完成: {downloaded}/{total} 个文件{GR:#}{D}<{D:#}"
+            "{D}>{D:#} {GR}{summary}{GR:#} {D}{}{D:#}",
+            hw_dir.display()
         )?;
     }
 
@@ -938,4 +946,117 @@ fn select_group_interactive<'a>(groups: &[&'a CourseGroup]) -> anyhow::Result<&'
     let selection = inquire::Select::new("选择批改组:", items).prompt()?;
     let idx = groups.iter().position(|g| g.name == selection).unwrap();
     Ok(groups[idx])
+}
+
+/// `-s` 的参数可以是学号或内部 ID，统一转成内部 ID
+async fn resolve_student(b: &Blackboard, student: &str) -> anyhow::Result<String> {
+    if student.starts_with('_') {
+        return Ok(student.to_owned());
+    }
+    anyhow::ensure!(
+        !student.is_empty() && student.chars().all(|c| c.is_ascii_alphanumeric()),
+        "'{student}' 不是学号或内部 ID"
+    );
+    let user = b
+        .get_user(&format!("userName:{student}"))
+        .await
+        .with_context(|| {
+            format!("找不到学号为 {student} 的学生，可以改用 `pku3b ta group show` 列出的内部 ID")
+        })?;
+    Ok(user.id)
+}
+
+async fn fetch_student_dir_name(b: &Blackboard, user_id: &str) -> String {
+    let user = b
+        .get_user(user_id)
+        .await
+        .inspect_err(|e| log::warn!("failed to fetch user {user_id}: {e:#}"))
+        .ok();
+    let student_no = user.as_ref().and_then(|u| u.student_no());
+    let name = user.as_ref().and_then(|u| u.name());
+    let dir = student_dir_name(user_id, student_no, name);
+    if student_no.is_none() || name.is_none() {
+        log::warn!("取不到 {user_id} 的学号或姓名，文件夹命名为 {dir}");
+    }
+    dir
+}
+
+/// 学生文件夹名：`学号_姓名`，缺学号或姓名时改用内部 ID
+fn student_dir_name(user_id: &str, student_no: Option<&str>, name: Option<&str>) -> String {
+    crate::filename::sanitize(&match (student_no, name) {
+        (Some(no), Some(name)) => format!("{no}_{name}"),
+        (None, Some(name)) => format!("{user_id}_{name}"),
+        (_, None) => user_id.to_owned(),
+    })
+}
+
+/// 每次尝试是该学生的第几次（按提交时间）
+fn number_attempts(attempts: &[AttemptRecord]) -> HashMap<String, usize> {
+    let mut sorted = attempts.iter().collect::<Vec<_>>();
+    sorted.sort_by(|a, b| a.attempt_date.cmp(&b.attempt_date));
+    let mut counts = HashMap::new();
+    sorted
+        .into_iter()
+        .map(|a| {
+            let n = counts.entry(&a.user_id).or_insert(0);
+            *n += 1;
+            (a.id.clone(), *n)
+        })
+        .collect()
+}
+
+/// 下载一个提交文件到 `dir`，返回保存的路径；已经下载过时返回 `None`
+async fn download_attempt_file(
+    b: &Blackboard,
+    file_id: &str,
+    attempt_id: &str,
+    course_id: &str,
+    dir: &std::path::Path,
+) -> anyhow::Result<Option<std::path::PathBuf>> {
+    let file = b.get_attempt_file(file_id, attempt_id, course_id).await?;
+    let name = crate::filename::sanitize(&file.file_name);
+    let data = b.download_attempt_file(&file.download_url).await?;
+    fs::create_dir_all(dir).await?;
+    let path = crate::filename::save_new(dir, &name, &data)
+        .with_context(|| format!("save {name} to {}", dir.display()))?;
+    if let Some(path) = &path
+        && *path != dir.join(&name)
+    {
+        log::warn!("已有同名但内容不同的文件，另存为 {}", path.display());
+    }
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn student_dir_falls_back_to_internal_id() {
+        let dir = |no, name| student_dir_name("_170599_1", no, name);
+        assert_eq!(dir(Some("2100012345"), Some("张三")), "2100012345_张三");
+        assert_eq!(dir(None, Some("张三")), "_170599_1_张三");
+        assert_eq!(dir(Some("2100012345"), None), "_170599_1");
+        assert_eq!(dir(None, None), "_170599_1");
+        // 不会跳出作业目录
+        assert_eq!(dir(Some("21"), Some("../张三")), "21_.._张三");
+    }
+
+    #[test]
+    fn attempts_are_numbered_per_student_by_date() {
+        let attempt = |id: &str, user: &str, date: &str| AttemptRecord {
+            id: id.to_owned(),
+            user_id: user.to_owned(),
+            status: None,
+            attempt_date: Some(date.to_owned()),
+            exempt: false,
+        };
+        let no = number_attempts(&[
+            attempt("a3", "u1", "2026-12-03T00:00:00.000Z"),
+            attempt("b1", "u2", "2026-12-02T00:00:00.000Z"),
+            attempt("a1", "u1", "2026-12-01T00:00:00.000Z"),
+            attempt("a2", "u1", "2026-12-02T00:00:00.000Z"),
+        ]);
+        assert_eq!((no["a1"], no["a2"], no["a3"], no["b1"]), (1, 2, 3, 1));
+    }
 }
