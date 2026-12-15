@@ -276,7 +276,24 @@ const MAX_CONSECUTIVE_FAILURES: usize = 3;
 #[cfg(feature = "autoelect")]
 const MAX_RETRY_DELAY: u64 = 300;
 
-/// 要补选的课程在补退选列表中找不到
+/// IAAA 限频（E21）后的等待时间（秒），比它要求的半小时稍长
+#[cfg(feature = "autoelect")]
+const RATE_LIMIT_DELAY: u64 = 31 * 60;
+
+/// 课程一直找不到时，每隔这么多轮才重新查一遍所有页，避免每轮都请求整个列表
+#[cfg(feature = "autoelect")]
+const SCAN_ALL_EVERY: usize = 20;
+
+/// 正在监控的课程
+#[cfg(feature = "autoelect")]
+struct WatchedCourse {
+    /// `page_id` 会随课程换页更新（不写回配置）
+    course: config::SupplementCourseConfig,
+    /// 已经连续多少轮没找到
+    misses: usize,
+}
+
+/// 要补选的课程在补退选列表中都找不到
 #[cfg(feature = "autoelect")]
 #[derive(Debug)]
 struct CourseNotFound(String);
@@ -291,17 +308,50 @@ impl std::fmt::Display for CourseNotFound {
 #[cfg(feature = "autoelect")]
 impl std::error::Error for CourseNotFound {}
 
-/// 重试也不会好转的错误：IAAA 拒绝登录（限频、密码错误等）、课程在补退选列表中
-/// 找不到、验证码连续识别错误（TT 识图按次计费）、TT 识图拒绝请求（账号密码错误、
+/// 重试也不会好转的错误：IAAA 拒绝登录（密码错误等，限频除外）、课程在补退选列表中
+/// 都找不到、验证码连续识别错误（TT 识图按次计费）、TT 识图拒绝请求（账号密码错误、
 /// 余额不足等）。其余错误视为暂时性的。
 #[cfg(feature = "autoelect")]
 fn is_persistent_error(e: &anyhow::Error) -> bool {
+    if is_rate_limited(e) {
+        return false;
+    }
     e.chain().any(|c| {
         c.is::<crate::api::low_level::iaaa::OAuthLoginError>()
             || c.is::<CourseNotFound>()
             || c.is::<crate::api::syllabus::CaptchaRetriesExhausted>()
             || c.is::<crate::ttshitu::ApiError>()
     })
+}
+
+/// IAAA 限频（E21），约半小时后自动解除
+#[cfg(feature = "autoelect")]
+fn is_rate_limited(e: &anyhow::Error) -> bool {
+    e.chain()
+        .filter_map(|c| c.downcast_ref::<crate::api::low_level::iaaa::OAuthLoginError>())
+        .any(|e| e.code == "E21")
+}
+
+/// 在补退选列表中查找课程，先查上次所在的页，找不到且 `scan_all` 时再查其余各页
+#[cfg(feature = "autoelect")]
+async fn find_course<F: Future<Output = anyhow::Result<Vec<SyllabusSupplementCourseData>>>>(
+    c: &config::SupplementCourseConfig,
+    total: usize,
+    scan_all: bool,
+    fetch: impl Fn(usize) -> F,
+) -> anyhow::Result<Option<SyllabusSupplementCourseData>> {
+    let others = (0..total).filter(|&page| scan_all && page != c.page_id);
+    let saved = Some(c.page_id).filter(|&page| page < total);
+    for page in saved.into_iter().chain(others) {
+        let data = fetch(page).await?;
+        if let Some(d) = data
+            .into_iter()
+            .find(|d| d.name == c.name && d.teacher == c.teacher && d.class_id == c.class_id)
+        {
+            return Ok(Some(d));
+        }
+    }
+    Ok(None)
 }
 
 /// 第 `streak` 次连续出现暂时性错误后的等待时间：从 `interval` 起每次加倍，
@@ -319,7 +369,7 @@ async fn autoelective_loop<R: Future<Output = anyhow::Result<Syllabus>>>(
     sy_ctor: impl Fn() -> R,
     interval: u64,
     ttshitu: &config::TTShiTuConfig,
-    mut items: Vec<config::SupplementCourseConfig>,
+    items: Vec<config::SupplementCourseConfig>,
     bark_cfg: Option<&config::BarkConfig>,
 ) -> anyhow::Result<()> {
     /// 查询并尝试补选 `items` 中的课程，已选上的课程从 `items` 中移除（重新登录后不再监控）。
@@ -329,7 +379,7 @@ async fn autoelective_loop<R: Future<Output = anyhow::Result<Syllabus>>>(
         interval: u64,
         ttshitu: &config::TTShiTuConfig,
         bark_cfg: Option<&config::BarkConfig>,
-        items: &mut Vec<config::SupplementCourseConfig>,
+        items: &mut Vec<WatchedCourse>,
         rounds: &mut usize,
     ) -> anyhow::Result<()> {
         notify(
@@ -345,16 +395,19 @@ async fn autoelective_loop<R: Future<Output = anyhow::Result<Syllabus>>>(
             let mut discards = Vec::new();
 
             let r = async {
-                let (_, elected) = sy.get_supplements_total_and_elected().await?;
+                let (total, elected) = sy.get_supplements_total_and_elected().await?;
+                let count = items.len();
+                let mut found_any = false;
+                let mut missing = Vec::new();
 
-                for (cidx, c) in items.iter().enumerate() {
+                for (cidx, WatchedCourse { course: c, misses }) in items.iter_mut().enumerate() {
                     if elected.iter().any(|e| {
                         e.name == c.name && e.teacher == c.teacher && e.class_id == c.class_id
                     }) {
                         println!(
                             "{D}[{D:#}{}{D}/{D:#}{}{D}]{D:#} {GR}已选上课程 {B}{} {} {}班{B:#}",
                             cidx + 1,
-                            items.len(),
+                            count,
                             c.name,
                             c.teacher,
                             c.class_id
@@ -374,29 +427,38 @@ async fn autoelective_loop<R: Future<Output = anyhow::Result<Syllabus>>>(
                     println!(
                         "{D}[{D:#}{}{D}/{D:#}{}{D}]{D:#} 查询课程 {B}{} {} {}班{B:#}...",
                         cidx + 1,
-                        items.len(),
+                        count,
                         c.name,
                         c.teacher,
                         c.class_id
                     );
-                    let data = sy.get_supplements(c.page_id).await?;
-                    let Some(index) = data.iter().position(|d| {
-                        d.name == c.name && d.teacher == c.teacher && d.class_id == c.class_id
-                    }) else {
-                        return Err(CourseNotFound(format!(
-                            "{} - {} - {}",
-                            c.name, c.teacher, c.class_id
-                        ))
-                        .into());
+                    let scan_all = *misses % SCAN_ALL_EVERY == 0;
+                    let Some(data) =
+                        find_course(c, total, scan_all, |page| sy.get_supplements(page)).await?
+                    else {
+                        // 只跳过这一门，继续查其它课程
+                        *misses += 1;
+                        log::warn!(
+                            "课程 {} {} {}班 在补退选列表中未找到，跳过",
+                            c.name,
+                            c.teacher,
+                            c.class_id
+                        );
+                        missing.push(format!("{} - {} - {}", c.name, c.teacher, c.class_id));
+                        continue;
                     };
+                    found_any = true;
+                    *misses = 0;
+                    c.page_id = data.page_id;
 
-                    let c = &data[index];
-
-                    if !c.is_full()? {
+                    if !data.is_full()? {
                         println!("{GR}有名额，正在尝试选课...{GR:#}");
-                        sy.elect(c, ttshitu.username.clone(), ttshitu.password.clone())
+                        sy.elect(&data, ttshitu.username.clone(), ttshitu.password.clone())
                             .await?;
                     }
+                }
+                if !found_any && !missing.is_empty() {
+                    return Err(CourseNotFound(missing.join("、")).into());
                 }
                 anyhow::Ok(())
             }
@@ -420,6 +482,10 @@ async fn autoelective_loop<R: Future<Output = anyhow::Result<Syllabus>>>(
         Ok(())
     }
 
+    let mut items: Vec<_> = items
+        .into_iter()
+        .map(|course| WatchedCourse { course, misses: 0 })
+        .collect();
     let mut rounds = 0;
     // 连续的「重试也不会好转」的错误次数，与连续的暂时性错误次数
     let mut failures = 0;
@@ -452,7 +518,9 @@ async fn autoelective_loop<R: Future<Output = anyhow::Result<Syllabus>>>(
             failures = 0;
             transient_streak = 0;
         }
-        let delay = if is_persistent_error(&err) {
+        let delay = if is_rate_limited(&err) {
+            RATE_LIMIT_DELAY
+        } else if is_persistent_error(&err) {
             failures += 1;
             if failures >= MAX_CONSECUTIVE_FAILURES {
                 let msg = format!("连续 {failures} 次出错，自动选课已退出");
@@ -476,15 +544,88 @@ async fn autoelective_loop<R: Future<Output = anyhow::Result<Syllabus>>>(
 #[cfg(all(test, feature = "autoelect"))]
 mod tests {
     use super::*;
+    use crate::api::syllabus::SyllabusBaseCourseData;
+
+    fn iaaa_error(code: &str) -> anyhow::Error {
+        anyhow::Error::new(crate::api::low_level::iaaa::OAuthLoginError {
+            code: code.into(),
+            msg: String::new(),
+        })
+        .context("login to syllabus")
+    }
+
+    /// 在 `pages`（每页若干课程名）中查找课程 `name`，返回所在页与依次请求过的页
+    async fn find_in(
+        pages: &[&[&str]],
+        name: &str,
+        page_id: usize,
+        scan_all: bool,
+    ) -> (Option<usize>, Vec<usize>) {
+        let course = config::SupplementCourseConfig {
+            page_id,
+            name: name.into(),
+            teacher: String::new(),
+            class_id: "1".into(),
+        };
+        let fetched = std::cell::RefCell::new(Vec::new());
+        let found = find_course(&course, pages.len(), scan_all, |page| {
+            fetched.borrow_mut().push(page);
+            let data = pages[page]
+                .iter()
+                .map(|name| SyllabusSupplementCourseData {
+                    base: SyllabusBaseCourseData {
+                        name: name.to_string(),
+                        category: String::new(),
+                        score: String::new(),
+                        hours_per_week: String::new(),
+                        teacher: String::new(),
+                        class_id: "1".into(),
+                        department: String::new(),
+                        classroom: String::new(),
+                        custom_n_or_np: String::new(),
+                        status: String::new(),
+                    },
+                    supplement_url: String::new(),
+                    page_id: page,
+                })
+                .collect();
+            async move { Ok(data) }
+        })
+        .await
+        .unwrap();
+        (found.map(|d| d.page_id), fetched.into_inner())
+    }
+
+    #[compio::test]
+    async fn find_course_follows_a_course_that_moved_to_another_page() {
+        let pages: &[&[&str]] = &[&["A", "B"], &["C"], &["D"]];
+        // 还在原来的页：只请求一页
+        assert_eq!(find_in(pages, "C", 1, true).await, (Some(1), vec![1]));
+        // 换到了别的页
+        assert_eq!(find_in(pages, "B", 1, true).await, (Some(0), vec![1, 0]));
+        // 列表变短，原来的页已经不存在
+        assert_eq!(find_in(pages, "D", 3, true).await, (Some(2), vec![0, 1, 2]));
+    }
+
+    #[compio::test]
+    async fn find_course_scans_other_pages_only_when_asked() {
+        let pages: &[&[&str]] = &[&["A", "B"], &["C"]];
+        assert_eq!(find_in(pages, "B", 1, false).await, (None, vec![1]));
+        assert_eq!(find_in(pages, "X", 1, true).await, (None, vec![1, 0]));
+    }
+
+    #[test]
+    fn rate_limit_is_waited_out_instead_of_counted() {
+        let e = iaaa_error("E21");
+        assert!(is_rate_limited(&e));
+        assert!(!is_persistent_error(&e));
+    }
 
     #[test]
     fn persistent_errors_are_recognized_through_context() {
-        let iaaa = anyhow::Error::new(crate::api::low_level::iaaa::OAuthLoginError {
-            code: "E21".into(),
-            msg: "Too many attempts".into(),
-        })
-        .context("login to syllabus");
+        let iaaa = iaaa_error("E01");
         assert!(is_persistent_error(&iaaa));
+        assert!(!is_rate_limited(&iaaa));
 
         let not_found = anyhow::Error::new(CourseNotFound("课程".into())).context("round");
         assert!(is_persistent_error(&not_found));
