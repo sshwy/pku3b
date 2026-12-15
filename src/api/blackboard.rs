@@ -319,17 +319,9 @@ impl Blackboard {
         Ok(w.results)
     }
 
-    pub async fn get_user_name(&self, user_id: &str) -> anyhow::Result<String> {
-        #[derive(Deserialize)]
-        struct UserName {
-            given: String,
-        }
-        #[derive(Deserialize)]
-        struct UserInfo {
-            name: UserName,
-        }
-        let info: UserInfo = self
-            .client
+    /// `user_id` 为内部 ID（如 `_170599_1`）或 `userName:<学号>`
+    pub async fn get_user(&self, user_id: &str) -> anyhow::Result<UserProfile> {
+        self.client
             .0
             .http_client
             .api_get(&format!(
@@ -337,8 +329,12 @@ impl Blackboard {
                 user_id
             ))
             .await
-            .context("fetch user name")?;
-        Ok(info.name.given)
+            .context("fetch user")
+    }
+
+    pub async fn get_user_name(&self, user_id: &str) -> anyhow::Result<String> {
+        let user = self.get_user(user_id).await?;
+        Ok(user.name().context("user name not available")?.to_owned())
     }
 
     pub async fn download_attempt_file(&self, download_url: &str) -> anyhow::Result<bytes::Bytes> {
@@ -398,48 +394,32 @@ impl Blackboard {
         Ok(())
     }
 
-    pub async fn get_attempt_file_info(
+    /// 一次尝试里全部提交文件的 file_id，没有提交文件时为空
+    pub async fn get_attempt_file_ids(
         &self,
         attempt_id: &str,
         course_id: &str,
         column_id: &str,
         membership_id: &str,
-    ) -> anyhow::Result<AttemptFileInfo> {
+    ) -> anyhow::Result<Vec<String>> {
         let html = self
             .client
             .bb_grading_page(column_id, course_id, attempt_id, membership_id)
             .await?;
+        Ok(parse_attempt_file_ids(&html.root_element().html()))
+    }
 
-        let html_str = html.root_element().html();
-        let file_id = regex::Regex::new(r"inlineView\(\s*event\s*,\s*'([^']+)'")
-            .unwrap()
-            .captures(&html_str)
-            .and_then(|c| c.get(1))
-            .map(|m| m.as_str().to_owned());
-
-        let Some(file_id) = file_id else {
-            return Ok(AttemptFileInfo::NoFile);
-        };
-
-        let json_text = self
+    pub async fn get_attempt_file(
+        &self,
+        file_id: &str,
+        attempt_id: &str,
+        course_id: &str,
+    ) -> anyhow::Result<AttemptFile> {
+        let json = self
             .client
-            .bb_inline_view(&file_id, attempt_id, course_id)
+            .bb_inline_view(file_id, attempt_id, course_id)
             .await?;
-
-        #[derive(Deserialize)]
-        struct InlineViewResponse {
-            #[serde(rename = "downloadUrl")]
-            download_url: Option<String>,
-            #[serde(rename = "fileName")]
-            file_name: Option<String>,
-        }
-        let iv: InlineViewResponse =
-            serde_json::from_str(&json_text).context("parse inlineView response")?;
-
-        Ok(AttemptFileInfo::File {
-            download_url: iv.download_url.unwrap_or_default(),
-            file_name: iv.file_name.unwrap_or_default(),
-        })
+        parse_inline_view(&json)
     }
 }
 
@@ -458,12 +438,70 @@ pub struct CourseMembership {
     pub user_id: String,
 }
 
-pub enum AttemptFileInfo {
-    NoFile,
-    File {
-        download_url: String,
-        file_name: String,
-    },
+/// 教学网用户。权限不足时接口可能不返回学号或姓名
+#[derive(Debug, Deserialize)]
+pub struct UserProfile {
+    pub id: String,
+    #[serde(rename = "userName")]
+    user_name: Option<String>,
+    name: Option<UserProfileName>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UserProfileName {
+    given: Option<String>,
+}
+
+impl UserProfile {
+    pub fn student_no(&self) -> Option<&str> {
+        non_blank(self.user_name.as_deref())
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        non_blank(self.name.as_ref()?.given.as_deref())
+    }
+}
+
+fn non_blank(s: Option<&str>) -> Option<&str> {
+    s.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// 学生在一次尝试中上传的一个文件
+#[derive(Debug, PartialEq)]
+pub struct AttemptFile {
+    pub download_url: String,
+    pub file_name: String,
+}
+
+/// 从评分页面提取全部提交文件的 file_id（同一文件可能有多个预览链接）
+fn parse_attempt_file_ids(html: &str) -> Vec<String> {
+    let re = regex::Regex::new(r"inlineView\(\s*event\s*,\s*'([^']+)'").unwrap();
+    let mut ids = Vec::new();
+    for c in re.captures_iter(html) {
+        let id = c[1].to_owned();
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+fn parse_inline_view(json: &str) -> anyhow::Result<AttemptFile> {
+    #[derive(Deserialize)]
+    struct InlineViewResponse {
+        #[serde(rename = "downloadUrl")]
+        download_url: Option<String>,
+        #[serde(rename = "fileName")]
+        file_name: Option<String>,
+    }
+    let iv: InlineViewResponse = serde_json::from_str(json).context("parse inlineView response")?;
+    Ok(AttemptFile {
+        download_url: iv
+            .download_url
+            .filter(|u| !u.is_empty())
+            .context("no downloadUrl in inlineView response")?,
+        file_name: iv.file_name.unwrap_or_default(),
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -1779,6 +1817,41 @@ fn parse_deadline(d: &str) -> Option<chrono::NaiveDateTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attempt_file_ids_include_every_file_once() {
+        let html = r#"
+            <a onclick="inlineView( event, '_11_1', 'x')">作业.pdf</a>
+            <a onclick="inlineView(event,'_11_1')">预览</a>
+            <a onclick="inlineView(event, '_12_1')">代码.zip</a>
+        "#;
+        assert_eq!(parse_attempt_file_ids(html), ["_11_1", "_12_1"]);
+        assert!(parse_attempt_file_ids("<p>只有文字</p>").is_empty());
+    }
+
+    #[test]
+    fn inline_view_without_download_url_is_an_error() {
+        let file =
+            parse_inline_view(r#"{"downloadUrl":"/bbcswebdav/x","fileName":"a.pdf"}"#).unwrap();
+        assert_eq!(file.download_url, "/bbcswebdav/x");
+        assert_eq!(file.file_name, "a.pdf");
+        assert!(parse_inline_view(r#"{"fileName":"a.pdf"}"#).is_err());
+        assert!(parse_inline_view(r#"{"downloadUrl":"","fileName":"a.pdf"}"#).is_err());
+    }
+
+    #[test]
+    fn user_profile_tolerates_hidden_fields() {
+        let parse = |s: &str| serde_json::from_str::<UserProfile>(s);
+        let full =
+            parse(r#"{"id":"_1_1","userName":"2100012345","name":{"given":"张三"}}"#).unwrap();
+        assert_eq!(full.student_no(), Some("2100012345"));
+        assert_eq!(full.name(), Some("张三"));
+        // 权限不足时接口会省略字段
+        let hidden = parse(r#"{"id":"_1_1"}"#).unwrap();
+        assert_eq!((hidden.student_no(), hidden.name()), (None, None));
+        let empty = parse(r#"{"id":"_1_1","userName":" ","name":{"given":""}}"#).unwrap();
+        assert_eq!((empty.student_no(), empty.name()), (None, None));
+    }
 
     #[test]
     fn submission_attachments_use_only_the_current_attempt_download_links() {

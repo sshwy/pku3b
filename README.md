@@ -250,16 +250,17 @@ pku3b ta hw ls -c _98207_1 # 跳过课程选择
 
 ### 下载作业提交
 
-默认仅下载未评分、最新一次提交，自动重命名为 `学号_姓名_原文件名`。文件保存到系统 Downloads 文件夹。
+默认仅下载未评分、最新一次提交，保存到 `~/Downloads/<作业名>/<学号_姓名>/`，文件名不变。已有的文件不会被覆盖：内容相同就跳过，不同就另存为 `名字 (1).pdf`。
 
 ```bash
 pku3b ta hw down                 # 交互选择作业下载
 pku3b ta hw down -g 1            # 只下载某组提交
 pku3b ta hw down -g 1 -i 3       # 指定作业（编号见 ta hw ls）
-pku3b ta hw down -g 1 -s _ID     # 只下载某学生（不需 -g）
+pku3b ta hw down -s 2100012345   # 只下载某学生（学号或内部 ID，不需 -g）
 pku3b ta hw down -g 1 -a         # 含已评分
-pku3b ta hw down -g 1 -A         # 所有历史提交
-pku3b ta hw down -g 1 --no-rename # 保留原始文件名
+pku3b ta hw down -g 1 -A         # 所有历史提交，按 第N次 分文件夹
+pku3b ta hw down -g 1 -d ./hw    # 换个位置，保存到 ./hw/<作业名>/
+pku3b ta hw down -g 1 --no-rename # 不按学生分文件夹
 pku3b ta hw down -g 1 --all-hw   # 一键下载所有作业（有确认弹窗）
 ```
 
