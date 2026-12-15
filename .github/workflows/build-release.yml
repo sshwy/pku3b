@@ -99,6 +99,7 @@ jobs:
         shell: bash
         env:
           HOMEBREW_GITHUB_API_TOKEN: ${{ secrets.HOMEBREW_GITHUB_API_TOKEN }}
+          GH_TOKEN: ${{ secrets.HOMEBREW_GITHUB_API_TOKEN }}
           HOMEBREW_NO_INSTALL_FROM_API: 1
           HOMEBREW_NO_AUTO_UPDATE: 1
           HOMEBREW_NO_ENV_HINTS: 1
@@ -153,18 +154,8 @@ jobs:
             exit 0
           fi
 
-          open_pr_count="$(gh pr list \
-            --repo "${TAP_REPO}" \
-            --state open \
-            --limit 100 \
-            --json title,headRefName \
-            --jq "[.[] | select(.title == \"${PR_TITLE}\" or .headRefName == \"${BRANCH}\")] | length")"
-          if [[ "${open_pr_count}" != "0" ]]; then
-            echo "An open pull request already bumps pku3b to ${VERSION}; skipping."
-            exit 0
-          fi
-
           brew tap --force sshwy/tools
+          brew trust --cask sshwy/tools/pku3b
           tap_dir="$(brew --repository sshwy/tools)"
 
           reset_tap() {
@@ -176,6 +167,19 @@ jobs:
           }
 
           for attempt in 1 2 3; do
+            open_pr_count="$(gh pr list \
+              --repo "${TAP_REPO}" \
+              --state open \
+              --limit 100 \
+              --json title,headRefName \
+              --jq "[.[] | select(.title == \"${PR_TITLE}\" or .headRefName == \"${BRANCH}\")] | length")"
+            if [[ "${open_pr_count}" != "0" ]]; then
+              echo "An open pull request already bumps pku3b to ${VERSION}; skipping."
+              exit 0
+            fi
+            # A branch without a PR is left over from a failed attempt and would block the push
+            gh api --silent -X DELETE "repos/${TAP_REPO}/git/refs/heads/${BRANCH}" 2>/dev/null || true
+
             reset_tap
             set +e
             output="$(brew bump-cask-pr \
