@@ -568,11 +568,19 @@ async fn ta_hw_down(
                 }
             };
 
-            let file_ids = b
+            let file_ids = match b
                 .get_attempt_file_ids(&attempt.id, &course_id, &hw_col.id, &membership.id)
-                .await?;
+                .await
+            {
+                Ok(ids) => ids,
+                Err(e) => {
+                    log::error!("failed to list files of {}: {e:#}", attempt.user_id);
+                    failed += 1;
+                    continue;
+                }
+            };
             if file_ids.is_empty() {
-                log::info!("{}: no file submission", attempt.user_id);
+                log::warn!("{}: 没有找到提交文件", attempt.user_id);
                 continue;
             }
 
@@ -993,7 +1001,7 @@ fn student_dir_name(user_id: &str, student_no: Option<&str>, name: Option<&str>)
 /// 每次尝试是该学生的第几次（按提交时间）
 fn number_attempts(attempts: &[AttemptRecord]) -> HashMap<String, usize> {
     let mut sorted = attempts.iter().collect::<Vec<_>>();
-    sorted.sort_by(|a, b| a.attempt_date.cmp(&b.attempt_date));
+    sorted.sort_by_key(|a| (a.attempt_date.is_none(), &a.attempt_date));
     let mut counts = HashMap::new();
     sorted
         .into_iter()
@@ -1048,15 +1056,18 @@ mod tests {
             id: id.to_owned(),
             user_id: user.to_owned(),
             status: None,
-            attempt_date: Some(date.to_owned()),
+            attempt_date: (!date.is_empty()).then(|| date.to_owned()),
             exempt: false,
         };
         let no = number_attempts(&[
+            // 没有提交时间的（如草稿）排在最后，不影响其他尝试的编号
+            attempt("draft", "u1", ""),
             attempt("a3", "u1", "2026-12-03T00:00:00.000Z"),
             attempt("b1", "u2", "2026-12-02T00:00:00.000Z"),
             attempt("a1", "u1", "2026-12-01T00:00:00.000Z"),
             attempt("a2", "u1", "2026-12-02T00:00:00.000Z"),
         ]);
         assert_eq!((no["a1"], no["a2"], no["a3"], no["b1"]), (1, 2, 3, 1));
+        assert_eq!(no["draft"], 4);
     }
 }
