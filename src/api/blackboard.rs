@@ -1296,11 +1296,15 @@ impl CourseContentData {
 
         let title = title_div.text().collect::<String>().trim().to_owned();
         // 只有指向内容页的链接（文件夹）才需要继续展开；文件、作业等条目的标题
-        // 也是链接，但用它们的 id 请求内容页只会拿回所在文件夹的同一页 (#43)
+        // 也是链接，但用它们的 id 请求内容页只会拿回所在文件夹的同一页 (#43)。
+        // 没识别出来的类型可能也是容器（如学习模块），有链接就展开
         let has_link = title_div
             .select(&Selector::parse("a").unwrap())
             .filter_map(|a| a.attr("href"))
-            .any(|href| href.contains("/webapps/blackboard/content/listContent"));
+            .any(|href| {
+                matches!(kind, CourseContentKind::Unknown)
+                    || href.contains("/webapps/blackboard/content/listContent")
+            });
 
         let descriptions = detail_div
             .select(&Selector::parse("div.vtbegenerated > *").unwrap())
@@ -1919,6 +1923,28 @@ mod tests {
                 "/webapps/bb-streammedia-hqy-bb_bb60/previewResource.action",
                 ""
             ),
+        );
+        let dom = scraper::Html::parse_document(&html);
+        let followed: Vec<_> = parse_content_list(&dom)
+            .into_iter()
+            .filter(|c| c.has_link)
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(followed, ["_1_1"]);
+    }
+
+    #[test]
+    fn parse_content_list_follows_unknown_kinds() {
+        // 学习模块等没识别出来的类型可能也是容器，里面的作业不能漏掉
+        let html = format!(
+            r#"<ul class="contentList" id="content_listContainer">{}{}</ul>"#,
+            content_li(
+                "学习模块",
+                "_1_1",
+                "/webapps/blackboard/execute/displayLearningUnit?content_id=_1_1",
+                ""
+            ),
+            content_li("文件", "_2_1", "/bbcswebdav/pid-2/xid-2", ""),
         );
         let dom = scraper::Html::parse_document(&html);
         let followed: Vec<_> = parse_content_list(&dom)
