@@ -3,7 +3,7 @@ use super::*;
 use crate::api::blackboard::{AttemptRecord, Blackboard, CourseGroup, CourseMembership};
 use anyhow::Context as _;
 use compio::fs;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 
 #[derive(clap::Args)]
@@ -54,12 +54,15 @@ enum TaHwCommands {
         otp_code: String,
         #[arg(short, long)]
         group: Option<usize>,
-        /// 直接给指定学生打分（学号，如 _170599_1），跳过交互
-        #[arg(short = 's', long, value_name = "USER_ID")]
+        /// 只给指定学生登分（学号或内部 ID，如 2100012345、_170599_1），跳过交互
+        #[arg(short = 's', long, value_name = "STUDENT")]
         student: Option<String>,
-        /// 分数（与 -s 配合使用）
+        /// 分数（不带 -s 时给全组未评分批量登分）
         #[arg(short = 'S', long, value_name = "SCORE", allow_hyphen_values = true)]
         score: Option<f64>,
+        /// 跳过确认（改分、超过满分、批量登分）
+        #[arg(short = 'y', long, default_value = "false")]
+        yes: bool,
         /// 课程 ID（如 _98207_1），不填则交互选择
         #[arg(short = 'c', long)]
         course: Option<String>,
@@ -144,8 +147,9 @@ pub async fn run(cmd: CommandTa, ctx: &CommandCtx<'_>) -> anyhow::Result<()> {
                 group,
                 student,
                 score,
+                yes,
                 course,
-            } => ta_grade(ctx, id, force, otp_code, group, student, score, course).await?,
+            } => ta_grade(ctx, id, force, otp_code, group, student, score, yes, course).await?,
             TaHwCommands::Down {
                 id,
                 force,
@@ -639,6 +643,7 @@ async fn ta_grade(
     group_idx: Option<usize>,
     student: Option<String>,
     score_arg: Option<f64>,
+    yes: bool,
     course: Option<String>,
 ) -> anyhow::Result<()> {
     let (b, sp) = load_blackboard(ctx, otp_code, force).await?;
@@ -661,39 +666,85 @@ async fn ta_grade(
         .context("fetch reconcile data")?;
 
     // Direct grading mode: -s <student> — no group needed
-    if let Some(sid) = &student {
-        let targets: Vec<&crate::api::blackboard::ReconcileAttempt> = data
+    if let Some(s) = &student {
+        let sid = resolve_student(&b, s).await?;
+        let attempts: Vec<&ReconcileAttempt> = data
             .attempts
             .iter()
-            .filter(|a| &a.student_user_id == sid)
+            .filter(|a| a.student_user_id == sid)
             .collect();
-        if targets.is_empty() {
-            anyhow::bail!("student '{sid}' not found in grading data");
+        if attempts.is_empty() {
+            anyhow::bail!("{s} 在这个作业里没有提交");
         }
-        let name = b.get_user_name(sid).await.unwrap_or_else(|_| sid.clone());
-        let existing = targets
-            .first()
-            .and_then(|a| {
-                a._reconciled_score
-                    .or_else(|| a.provisional_grades.first().and_then(|pg| pg.score))
-            })
-            .map(|s| format!(" (当前: {s})"))
-            .unwrap_or_default();
-        let score_val = match score_arg {
-            Some(s) => s,
+        // 全部已评分时才需要提交时间来判断哪次是最新的
+        let records = if attempts.iter().any(|a| is_ungraded(a)) {
+            Vec::new()
+        } else {
+            sp.set_message(format!("fetching attempts for {s}..."));
+            detail
+                .get_attempts(&hw_col.id)
+                .await
+                .context("fetch attempts")?
+        };
+        let targets = plan_grade(&attempts, &records).context("no attempts found")?;
+        let (target_ids, regrade, old_score) = match targets {
+            GradeTargets::Ungraded(list) => (list, false, None),
+            GradeTargets::Regrade(a) => (vec![a], true, current_score(a)),
+        };
+        let name = b.get_user_name(&sid).await.unwrap_or_else(|_| sid.clone());
+
+        let (score_val, over_max) = match score_arg {
+            Some(s) => (s, validate_score(s, possible)?),
             None => {
+                let prompt = match (old_score, target_ids.len()) {
+                    (Some(old), _) => format!("{name} (当前: {old}，满分 {possible:.0}):"),
+                    (None, n) if n > 1 => {
+                        format!("{name} (未评分 {n} 次，满分 {possible:.0}):")
+                    }
+                    (None, _) => format!("{name} (满分 {possible:.0}):"),
+                };
                 sp.finish_and_clear();
-                let prompt = format!("{name}{existing} (满分 {possible:.0}):");
-                let input: String = inquire::Text::new(&prompt).prompt()?;
-                input.trim().parse().context("invalid score")?
+                match prompt_score(&prompt, possible, false)? {
+                    ScoreChoice::Score { score, over_max } => (score, over_max),
+                    ScoreChoice::Skip | ScoreChoice::Exit => return Ok(()),
+                }
             }
         };
+
+        if over_max {
+            log::warn!("{score_val} 超过满分 {possible:.0}");
+        }
+        if regrade || over_max {
+            sp.finish_and_clear();
+            let over = if over_max {
+                format!("（超过满分 {possible:.0}）")
+            } else {
+                String::new()
+            };
+            let msg = if regrade {
+                match old_score {
+                    Some(old) => format!(
+                        "{name} 当前分数 {old}，确认改为 {score_val}？只改最新一次尝试{over}"
+                    ),
+                    None => {
+                        format!("{name} 已经评过分，确认改为 {score_val}？只改最新一次尝试{over}")
+                    }
+                }
+            } else {
+                format!("{name} 的分数 {score_val} 超过满分 {possible:.0}，确认登分？")
+            };
+            if !confirm(&msg, yes)? {
+                println!("已取消");
+                return Ok(());
+            }
+        }
+
+        sp.set_message("grading...");
         let nonce = b
             .get_reconcile_nonce(&course_id, &hw_col.id)
             .await
             .context("get nonce")?;
-        sp.set_message("grading...");
-        for a in &targets {
+        for a in &target_ids {
             b.save_grade(
                 &a.attempt_id,
                 &hw_col.id,
@@ -704,11 +755,16 @@ async fn ta_grade(
             )
             .await?;
         }
-        sp.finish_with_message(format!(
-            "  {GR}✓{GR:#} {name} = {score_val}  ({D}{} attempts{})",
-            targets.len(),
-            "{D:#}"
-        ));
+        let msg = match (regrade, old_score) {
+            (true, Some(old)) => {
+                format!("  {GR}✓{GR:#} {name}: {old} -> {score_val}  ({D}改分{D:#})")
+            }
+            _ => format!(
+                "  {GR}✓{GR:#} {name} = {score_val}  ({D}{} attempts{D:#})",
+                target_ids.len()
+            ),
+        };
+        sp.finish_with_message(msg);
         return Ok(());
     }
 
@@ -717,59 +773,67 @@ async fn ta_grade(
     let sub_groups: Vec<&CourseGroup> = groups.iter().filter(|g| !g.is_group_set).collect();
     let group = resolve_group(&sub_groups, group_idx)?;
 
-    // Get group members + membership mapping
-    let group_members: std::collections::HashSet<String> = b
+    // Get group members
+    let group_members: HashSet<String> = b
         .get_group_users(&course_id, &group.id)
         .await?
         .into_iter()
         .collect();
-    // Filter
-    let mut pending: Vec<&crate::api::blackboard::ReconcileAttempt> = data
-        .attempts
-        .iter()
-        .filter(|a| group_members.contains(&a.student_user_id) && a.status == "NEEDS_GRADING")
-        .collect();
-    pending.sort_by(|a, b| a.student_user_id.cmp(&b.student_user_id));
+    let students = pending_by_student(&data.attempts, &group_members);
 
-    if pending.is_empty() {
+    if students.is_empty() {
         sp.finish_with_message("all submissions are already graded!");
         return Ok(());
     }
 
-    // Get nonce
-    sp.set_message("preparing grading session...");
-    let nonce = b
-        .get_reconcile_nonce(&course_id, &hw_col.id)
-        .await
-        .context("get nonce")?;
-
     // Batch grading mode: -S <score> without -s — grade all pending
     if let Some(score_val) = score_arg {
-        let total = pending.len();
+        let over_max = validate_score(score_val, possible)?;
+        if over_max {
+            log::warn!("{score_val} 超过满分 {possible:.0}");
+        }
+        let people = students.len();
+        let total: usize = students.iter().map(|(_, list)| list.len()).sum();
         sp.finish_and_clear();
-        let confirmed = inquire::Confirm::new(&format!(
-            "确认给 {B}{}{B:#} 全组 {total} 人打 {RD}{score_val}{RD:#} 分？",
+        let times = if total > people {
+            format!("（{total} 次未评分）")
+        } else {
+            String::new()
+        };
+        let over = if over_max {
+            format!("（超过满分 {possible:.0}）")
+        } else {
+            String::new()
+        };
+        let msg = format!(
+            "确认给 {B}{}{B:#} 全组 {people} 人{times}打 {RD}{score_val}{RD:#} 分？{over}",
             group.name
-        ))
-        .with_default(false)
-        .prompt()?;
-        if !confirmed {
+        );
+        if !confirm(&msg, yes)? {
+            println!("已取消");
             return Ok(());
         }
+        sp.set_message("preparing grading session...");
+        let nonce = b
+            .get_reconcile_nonce(&course_id, &hw_col.id)
+            .await
+            .context("get nonce")?;
         sp.set_message("batch grading...");
         let mut graded = 0usize;
-        for a in &pending {
-            b.save_grade(
-                &a.attempt_id,
-                &hw_col.id,
-                score_val,
-                &course_id,
-                &nonce,
-                None,
-            )
-            .await?;
-            graded += 1;
-            sp.set_message(format!("batch grading [{graded}/{total}]"));
+        for (_, list) in &students {
+            for a in list {
+                b.save_grade(
+                    &a.attempt_id,
+                    &hw_col.id,
+                    score_val,
+                    &course_id,
+                    &nonce,
+                    None,
+                )
+                .await?;
+                graded += 1;
+                sp.set_message(format!("batch grading [{graded}/{total}]"));
+            }
         }
         sp.finish_with_message(format!(
             "  {GR}✓{GR:#} {graded}/{total} graded = {score_val}"
@@ -777,39 +841,54 @@ async fn ta_grade(
         return Ok(());
     }
 
+    sp.set_message("preparing grading session...");
+    let nonce = b
+        .get_reconcile_nonce(&course_id, &hw_col.id)
+        .await
+        .context("get nonce")?;
     sp.finish_and_clear();
 
     let mp = pbar::new_spinner_on(ctx.multi);
     let mut graded = 0usize;
-    let total = pending.len();
+    let total_students = students.len();
+    let total_attempts: usize = students.iter().map(|(_, list)| list.len()).sum();
 
-    for (i, a) in pending.iter().enumerate() {
+    'students: for (i, (sid, attempts)) in students.iter().enumerate() {
         let name = b
-            .get_user_name(&a.student_user_id)
+            .get_user_name(sid)
             .await
-            .unwrap_or_else(|_| a.student_user_id.clone());
+            .unwrap_or_else(|_| sid.to_string());
+        let n = attempts.len();
+        let prompt = format!(
+            "[{}/{}] {} (未评分 {n} 次，满分 {:.0}):",
+            i + 1,
+            total_students,
+            name,
+            possible
+        );
 
-        let prompt = format!("[{}/{}] {} (满分 {:.0}):", i + 1, total, name, possible);
-        let input: String = inquire::Text::new(&prompt)
-            .with_help_message("输入分数，q 跳过，e 退出")
-            .prompt()?;
-
-        if input.trim().eq_ignore_ascii_case("q") {
-            continue;
-        }
-        if input.trim().eq_ignore_ascii_case("e") {
-            break;
-        }
-
-        let score: f64 = match input.trim().parse() {
-            Ok(s) => s,
-            Err(_) => {
-                println!("  {RD}无效分数，跳过{RD:#}");
-                continue;
+        let score = loop {
+            match prompt_score(&prompt, possible, true)? {
+                ScoreChoice::Skip => continue 'students,
+                ScoreChoice::Exit => break 'students,
+                ScoreChoice::Score { score, over_max } => {
+                    if over_max {
+                        println!("  {RD}注意: {score} 超过满分 {possible:.0}{RD:#}");
+                        if !confirm(&format!("确认给 {name} 登 {score} 分？"), yes)? {
+                            continue;
+                        }
+                    }
+                    break score;
+                }
             }
         };
 
-        let feedback_prompt = format!("[{}/{}] {} 评语（可选，回车跳过）:", i + 1, total, name,);
+        let feedback_prompt = format!(
+            "[{}/{}] {} 评语（可选，回车跳过）:",
+            i + 1,
+            total_students,
+            name
+        );
         let feedback: String = inquire::Text::new(&feedback_prompt)
             .with_help_message("输入评语，回车跳过")
             .prompt()?;
@@ -822,33 +901,44 @@ async fn ta_grade(
         mp.set_message(format!(
             "[{}/{}] saving grade {}={}...",
             i + 1,
-            total,
+            total_students,
             name,
             score
         ));
 
-        match b
-            .save_grade(
-                &a.attempt_id,
-                &hw_col.id,
-                score,
-                &course_id,
-                &nonce,
-                feedback_opt.as_deref(),
-            )
-            .await
-        {
-            Ok(_) => {
-                graded += 1;
-                let fb_info = feedback_opt
-                    .as_ref()
-                    .map(|f| format!(" [评语: {}]", f))
-                    .unwrap_or_default();
-                println!("  {GR}✓ 已保存: {}={}{fb_info}{GR:#}", name, score);
+        let mut saved = 0usize;
+        for a in attempts {
+            match b
+                .save_grade(
+                    &a.attempt_id,
+                    &hw_col.id,
+                    score,
+                    &course_id,
+                    &nonce,
+                    feedback_opt.as_deref(),
+                )
+                .await
+            {
+                Ok(_) => {
+                    saved += 1;
+                    graded += 1;
+                }
+                Err(e) => {
+                    println!("  {RD}✗ 保存失败: {e:#}{RD:#}");
+                }
             }
-            Err(e) => {
-                println!("  {RD}✗ 保存失败: {e:#}{RD:#}");
-            }
+        }
+        if saved > 0 {
+            let fb_info = feedback_opt
+                .as_ref()
+                .map(|f| format!(" [评语: {}]", f))
+                .unwrap_or_default();
+            let times = if n > 1 {
+                format!("（{saved}/{n} 次尝试）")
+            } else {
+                String::new()
+            };
+            println!("  {GR}✓ 已保存: {}={}{fb_info}{times}{GR:#}", name, score);
         }
     }
 
@@ -856,7 +946,7 @@ async fn ta_grade(
 
     writeln!(
         std::io::stdout(),
-        "{D}>{D:#} {GR}完成: {graded}/{total} 个评分已提交{GR:#}{D}<{D:#}"
+        "{D}>{D:#} {GR}完成: {graded}/{total_attempts} 个评分已提交{GR:#}{D}<{D:#}"
     )?;
 
     Ok(())
@@ -1035,9 +1125,281 @@ async fn download_attempt_file(
     Ok(path)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ScoreCheck {
+    Ok,
+    OverMax,
+}
+
+fn check_score(score: f64, possible: f64) -> Result<ScoreCheck, &'static str> {
+    if score.is_nan() {
+        Err("分数不是有效数字")
+    } else if score.is_infinite() {
+        Err("分数不能是无穷大")
+    } else if score < 0.0 {
+        Err("分数不能是负数")
+    } else if score > possible {
+        Ok(ScoreCheck::OverMax)
+    } else {
+        Ok(ScoreCheck::Ok)
+    }
+}
+
+/// 校验命令行传入的分数，返回是否超过满分
+fn validate_score(score: f64, possible: f64) -> anyhow::Result<bool> {
+    match check_score(score, possible) {
+        Ok(check) => Ok(check == ScoreCheck::OverMax),
+        Err(reason) => anyhow::bail!("{reason}"),
+    }
+}
+
+fn is_ungraded(attempt: &ReconcileAttempt) -> bool {
+    attempt.status == "NEEDS_GRADING"
+}
+
+fn current_score(attempt: &ReconcileAttempt) -> Option<f64> {
+    attempt
+        ._reconciled_score
+        .or_else(|| attempt.provisional_grades.first().and_then(|pg| pg.score))
+}
+
+#[derive(Debug)]
+enum GradeTargets<'a> {
+    Ungraded(Vec<&'a ReconcileAttempt>),
+    Regrade(&'a ReconcileAttempt),
+}
+
+fn plan_grade<'a>(
+    attempts: &[&'a ReconcileAttempt],
+    records: &[AttemptRecord],
+) -> Option<GradeTargets<'a>> {
+    let ungraded: Vec<_> = attempts
+        .iter()
+        .copied()
+        .filter(|a| is_ungraded(a))
+        .collect();
+    if !ungraded.is_empty() {
+        return Some(GradeTargets::Ungraded(ungraded));
+    }
+    latest_attempt(attempts, records).map(GradeTargets::Regrade)
+}
+
+fn latest_attempt<'a>(
+    attempts: &[&'a ReconcileAttempt],
+    records: &[AttemptRecord],
+) -> Option<&'a ReconcileAttempt> {
+    let dates: HashMap<&str, &str> = records
+        .iter()
+        .filter_map(|r| r.attempt_date.as_deref().map(|d| (r.id.as_str(), d)))
+        .collect();
+    attempts.iter().copied().max_by_key(|a| {
+        let date = dates.get(a.attempt_id.as_str()).copied();
+        (date.is_some(), date, attempt_pk(&a.attempt_id))
+    })
+}
+
+/// attempt id 形如 `_170599_1`，中间的数字随创建顺序递增，没有提交时间时用来判断先后
+fn attempt_pk(attempt_id: &str) -> u64 {
+    attempt_id
+        .strip_prefix('_')
+        .and_then(|s| s.rsplit('_').nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+}
+
+fn pending_by_student<'a>(
+    attempts: &'a [ReconcileAttempt],
+    group_members: &HashSet<String>,
+) -> Vec<(&'a str, Vec<&'a ReconcileAttempt>)> {
+    let mut by_student: HashMap<&str, Vec<&ReconcileAttempt>> = HashMap::new();
+    for a in attempts {
+        if group_members.contains(&a.student_user_id) && is_ungraded(a) {
+            by_student
+                .entry(a.student_user_id.as_str())
+                .or_default()
+                .push(a);
+        }
+    }
+    let mut students: Vec<_> = by_student.into_iter().collect();
+    students.sort_by_key(|(uid, _)| *uid);
+    students
+}
+
+/// 需要确认时调用；`yes` 为 true 时直接通过，没有交互终端时报错提示加 -y
+fn confirm(prompt: &str, yes: bool) -> anyhow::Result<bool> {
+    if yes {
+        return Ok(true);
+    }
+    use std::io::IsTerminal as _;
+    anyhow::ensure!(
+        std::io::stdin().is_terminal(),
+        "需要确认，但当前不是交互终端，请加上 -y/--yes"
+    );
+    Ok(inquire::Confirm::new(prompt).with_default(false).prompt()?)
+}
+
+enum ScoreChoice {
+    Score { score: f64, over_max: bool },
+    Skip,
+    Exit,
+}
+
+/// 询问分数直到格式和范围合法；q 跳过，allow_exit 时 e 退出
+fn prompt_score(prompt: &str, possible: f64, allow_exit: bool) -> anyhow::Result<ScoreChoice> {
+    let help = if allow_exit {
+        "输入分数，q 跳过，e 退出"
+    } else {
+        "输入分数，q 取消"
+    };
+    loop {
+        let input: String = inquire::Text::new(prompt)
+            .with_help_message(help)
+            .prompt()?;
+        let input = input.trim();
+        if input.eq_ignore_ascii_case("q") {
+            return Ok(ScoreChoice::Skip);
+        }
+        if allow_exit && input.eq_ignore_ascii_case("e") {
+            return Ok(ScoreChoice::Exit);
+        }
+        let score: f64 = match input.parse() {
+            Ok(s) => s,
+            Err(_) => {
+                println!("  {RD}请输入数字{RD:#}");
+                continue;
+            }
+        };
+        match check_score(score, possible) {
+            Err(reason) => println!("  {RD}{reason}{RD:#}"),
+            Ok(check) => {
+                return Ok(ScoreChoice::Score {
+                    score,
+                    over_max: check == ScoreCheck::OverMax,
+                });
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::blackboard::ProvisionalGrade;
+
+    fn attempt(id: &str, user: &str, status: &str) -> ReconcileAttempt {
+        ReconcileAttempt {
+            attempt_id: id.to_owned(),
+            student_user_id: user.to_owned(),
+            status: status.to_owned(),
+            _reconciled_score: None,
+            provisional_grades: Vec::new(),
+        }
+    }
+
+    fn record(id: &str, date: Option<&str>) -> AttemptRecord {
+        AttemptRecord {
+            id: id.to_owned(),
+            user_id: "u".to_owned(),
+            status: None,
+            attempt_date: date.map(str::to_owned),
+            exempt: false,
+        }
+    }
+
+    #[test]
+    fn score_validation_rejects_invalid_and_flags_over_max() {
+        assert_eq!(check_score(0.0, 100.0), Ok(ScoreCheck::Ok));
+        assert_eq!(check_score(85.5, 100.0), Ok(ScoreCheck::Ok));
+        assert_eq!(check_score(100.0, 100.0), Ok(ScoreCheck::Ok));
+        assert_eq!(check_score(100.5, 100.0), Ok(ScoreCheck::OverMax));
+        assert!(check_score(f64::NAN, 100.0).is_err());
+        assert!(check_score(f64::INFINITY, 100.0).is_err());
+        assert!(check_score(f64::NEG_INFINITY, 100.0).is_err());
+        assert!(check_score(-0.5, 100.0).is_err());
+    }
+
+    #[test]
+    fn current_score_prefers_reconciled_score() {
+        let mut a = attempt("_1_1", "u1", "COMPLETED");
+        a._reconciled_score = Some(85.0);
+        a.provisional_grades.push(ProvisionalGrade {
+            _grader_user_id: None,
+            score: Some(80.0),
+            _status: "x".to_owned(),
+        });
+        assert_eq!(current_score(&a), Some(85.0));
+        a._reconciled_score = None;
+        assert_eq!(current_score(&a), Some(80.0));
+    }
+
+    #[test]
+    fn grade_plan_only_uses_ungraded_attempts() {
+        let a1 = attempt("_1_1", "u1", "NEEDS_GRADING");
+        let a2 = attempt("_2_1", "u1", "COMPLETED");
+        let a3 = attempt("_3_1", "u1", "NEEDS_GRADING");
+        let attempts = [&a1, &a2, &a3];
+        let records = [
+            record("_1_1", Some("2026-12-01T00:00:00Z")),
+            record("_3_1", Some("2026-12-03T00:00:00Z")),
+        ];
+        match plan_grade(&attempts, &records) {
+            Some(GradeTargets::Ungraded(targets)) => {
+                let ids: Vec<_> = targets.iter().map(|a| a.attempt_id.as_str()).collect();
+                assert_eq!(ids, ["_1_1", "_3_1"]);
+            }
+            other => panic!("expected ungraded targets, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn grade_plan_regrades_only_latest_graded_attempt() {
+        // 有提交时间的按时间算最新，和输入顺序、id 里的序号无关
+        let newer = attempt("_100_1", "u1", "COMPLETED");
+        let older = attempt("_200_1", "u1", "COMPLETED");
+        let attempts = [&older, &newer];
+        let records = [
+            record("_100_1", Some("2026-12-03T00:00:00Z")),
+            record("_200_1", Some("2026-12-01T00:00:00Z")),
+        ];
+        match plan_grade(&attempts, &records) {
+            Some(GradeTargets::Regrade(a)) => assert_eq!(a.attempt_id, "_100_1"),
+            other => panic!("expected regrade of latest attempt, got {other:?}"),
+        }
+        assert!(plan_grade(&[], &[]).is_none());
+    }
+
+    #[test]
+    fn grade_plan_latest_falls_back_to_attempt_id_without_dates() {
+        let a1 = attempt("_100_1", "u1", "COMPLETED");
+        let a2 = attempt("_200_1", "u1", "COMPLETED");
+        let attempts = [&a1, &a2];
+        match plan_grade(&attempts, &[]) {
+            Some(GradeTargets::Regrade(a)) => assert_eq!(a.attempt_id, "_200_1"),
+            other => panic!("expected regrade, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pending_by_student_groups_ungraded_group_members() {
+        let attempts = [
+            attempt("_1_1", "u2", "NEEDS_GRADING"),
+            attempt("_2_1", "u1", "NEEDS_GRADING"),
+            attempt("_3_1", "u1", "NEEDS_GRADING"),
+            attempt("_4_1", "u1", "COMPLETED"),
+            attempt("_5_1", "u3", "NEEDS_GRADING"),
+        ];
+        let members: std::collections::HashSet<String> =
+            ["u1", "u2"].iter().map(|s| s.to_string()).collect();
+        let grouped = pending_by_student(&attempts, &members);
+        let summary: Vec<(&str, Vec<&str>)> = grouped
+            .iter()
+            .map(|(uid, list)| (*uid, list.iter().map(|a| a.attempt_id.as_str()).collect()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![("u1", vec!["_2_1", "_3_1"]), ("u2", vec!["_1_1"])]
+        );
+    }
 
     #[test]
     fn student_dir_falls_back_to_internal_id() {
