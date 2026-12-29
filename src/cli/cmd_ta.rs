@@ -1115,14 +1115,8 @@ async fn download_attempt_file(
     let name = crate::filename::sanitize(&file.file_name);
     let data = b.download_attempt_file(&file.download_url).await?;
     fs::create_dir_all(dir).await?;
-    let path = crate::filename::save_new(dir, &name, &data)
-        .with_context(|| format!("save {name} to {}", dir.display()))?;
-    if let Some(path) = &path
-        && *path != dir.join(&name)
-    {
-        log::warn!("已有同名但内容不同的文件，另存为 {}", path.display());
-    }
-    Ok(path)
+    crate::filename::save_new(dir, &name, &data)
+        .with_context(|| format!("save {name} to {}", dir.display()))
 }
 
 #[derive(Debug, PartialEq, Eq)]

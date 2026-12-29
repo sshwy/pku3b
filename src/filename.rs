@@ -43,7 +43,7 @@ fn is_windows_device_name(name: &str) -> bool {
 /// 把 `data` 以 `name` 为名存到 `dir`，不覆盖已有文件，返回写入的路径：
 ///
 /// - 同名文件已存在且内容相同时不再写入，返回 `None`；
-/// - 内容不同时依次改用 `name (1).ext`、`name (2).ext`……
+/// - 内容不同时依次改用 `name (1).ext`、`name (2).ext`……，并提示用户。
 pub fn save_new(dir: &Path, name: &str, data: &[u8]) -> std::io::Result<Option<PathBuf>> {
     let (stem, ext) = match name.rfind('.') {
         Some(i) if i > 0 => name.split_at(i),
@@ -58,6 +58,9 @@ pub fn save_new(dir: &Path, name: &str, data: &[u8]) -> std::io::Result<Option<P
                     drop(file);
                     let _ = std::fs::remove_file(&path);
                     return Err(e);
+                }
+                if index > 0 {
+                    log::warn!("已有同名但内容不同的文件，另存为 {}", path.display());
                 }
                 return Ok(Some(path));
             }

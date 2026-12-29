@@ -5,13 +5,13 @@ use lopdf::{
     content::{Content, Operation},
     dictionary,
 };
-use std::path::Path;
 
 /// A4 in PDF points when no image is available to infer page size.
 const DEFAULT_PAGE_W: i64 = 595;
 const DEFAULT_PAGE_H: i64 = 842;
 
-pub fn images2pdf(images: &[Option<Bytes>], dest: impl AsRef<Path>) -> anyhow::Result<()> {
+/// 把每页的图片拼成一个 PDF，返回文件内容
+pub fn images2pdf(images: &[Option<Bytes>]) -> anyhow::Result<Vec<u8>> {
     let mut doc = Document::with_version("1.5");
 
     let pages_id = doc.new_object_id();
@@ -127,7 +127,8 @@ pub fn images2pdf(images: &[Option<Bytes>], dest: impl AsRef<Path>) -> anyhow::R
     doc.trailer.set("Root", catalog_id);
 
     doc.compress();
-    doc.save(dest)?;
+    let mut pdf = Vec::new();
+    doc.save_to(&mut pdf)?;
 
-    Ok(())
+    Ok(pdf)
 }
