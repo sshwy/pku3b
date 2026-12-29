@@ -47,8 +47,18 @@ jobs:
           # Make Rust compile to our target (defined in the matrix)
           targets: ${{ matrix.target }}
 
+      - name: Check that the tag matches the version in Cargo.toml
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          crate_version="$(cargo pkgid | sed 's/.*[#@]//')"
+          if [ "$crate_version" != "$VERSION" ]; then
+            echo "Tag $VERSION does not match the version in Cargo.toml ($crate_version)"
+            exit 1
+          fi
+
       - name: Build
-        run: cargo build --verbose --release --target ${{ matrix.target }}
+        run: cargo build --locked --verbose --release --target ${{ matrix.target }}
 
       - name: Build archive
         shell: bash
