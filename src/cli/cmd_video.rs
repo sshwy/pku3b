@@ -226,7 +226,7 @@ mod tests {
         playlist
     }
 
-    async fn response(status: &str, advertised: usize, body: &[u8]) -> cyper::Response {
+    async fn response(status: &str, advertised: usize, body: &[u8]) -> crate::http::Response {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let status = status.to_owned();
@@ -249,7 +249,8 @@ mod tests {
                 socket.write_all(chunk).unwrap();
             }
         });
-        let client = cyper::Client::builder().no_proxy().build().unwrap();
+        let client =
+            crate::http::Client::from_cyper(cyper::Client::builder().no_proxy().build().unwrap());
         let result = client
             .get(format!("http://{addr}/video.mp4"))
             .unwrap()
@@ -646,7 +647,10 @@ pub async fn download(
 }
 
 #[cfg(feature = "video-download")]
-async fn download_mp4(response: cyper::Response, dest: &std::path::Path) -> anyhow::Result<()> {
+async fn download_mp4(
+    mut response: crate::http::Response,
+    dest: &std::path::Path,
+) -> anyhow::Result<()> {
     anyhow::ensure!(
         response.status() == http::StatusCode::OK,
         "get MP4 source returned {}",
@@ -658,10 +662,8 @@ async fn download_mp4(response: cyper::Response, dest: &std::path::Path) -> anyh
         .await
         .context("create MP4 partial file")?;
     let mut file = std::io::Cursor::new(file);
-    let mut stream = response.bytes_stream();
     let mut downloaded = 0_u64;
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.context("read MP4 response")?;
+    while let Some(chunk) = response.chunk().await.context("read MP4 response")? {
         downloaded += chunk.len() as u64;
         buf_try!(@try file.write_all(chunk).await);
     }

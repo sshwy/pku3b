@@ -3,9 +3,11 @@
 //! This module wraps `cyper` to provide a lightweight, cloneable client that can
 //! persist cookies observed via `Set-Cookie` response headers.
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use cookie_store::CookieStore;
-use cyper::{Body, IntoUrl, Response};
+use cyper::{Body, IntoUrl};
+use futures_util::TryStreamExt as _;
 use http::{HeaderName, HeaderValue};
 use serde::Serialize;
 
@@ -21,6 +23,25 @@ pub(crate) fn log_url(url: &str) -> String {
     url.to_string()
 }
 
+/// Give up after hearing nothing from the server for this long: while waiting for the
+/// response headers, for a whole page, or for the next piece of a download.
+///
+/// `cyper` has no timeouts, so without this a dropped connection hangs forever.
+const TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Response headers only arrive after the whole request body is sent, so allow uploads
+/// extra time at this speed (bytes per second).
+const MIN_UPLOAD_SPEED: u64 = 16 * 1024;
+
+async fn or_timeout<T>(
+    limit: Duration,
+    fut: impl Future<Output = cyper::Result<T>>,
+) -> cyper::Result<T> {
+    compio::time::timeout(limit, fut)
+        .await
+        .unwrap_or(Err(cyper::Error::Timeout))
+}
+
 #[derive(Debug, Clone)]
 /// A `cyper` client with a shared, persistable cookie store.
 ///
@@ -30,6 +51,7 @@ pub(crate) fn log_url(url: &str) -> String {
 pub struct Client {
     http_client: cyper::Client,
     cookie_store: Arc<RwLock<CookieStore>>,
+    timeout: Duration,
 }
 
 impl Client {
@@ -38,6 +60,7 @@ impl Client {
         Self {
             http_client: client,
             cookie_store: Arc::new(RwLock::default()),
+            timeout: TIMEOUT,
         }
     }
 
@@ -46,6 +69,7 @@ impl Client {
         Ok(RequestBuilder {
             builder: self.http_client.get(url)?,
             cookie_store: self.cookie_store.clone(),
+            timeout: self.timeout,
         })
     }
 
@@ -54,6 +78,7 @@ impl Client {
         Ok(RequestBuilder {
             builder: self.http_client.post(url)?,
             cookie_store: self.cookie_store.clone(),
+            timeout: self.timeout,
         })
     }
 
@@ -101,6 +126,7 @@ impl Client {
 pub struct RequestBuilder {
     builder: cyper::RequestBuilder,
     cookie_store: Arc<RwLock<CookieStore>>,
+    timeout: Duration,
 }
 
 impl RequestBuilder {
@@ -109,6 +135,7 @@ impl RequestBuilder {
         Ok(RequestBuilder {
             builder: self.builder.query(query)?,
             cookie_store: self.cookie_store,
+            timeout: self.timeout,
         })
     }
 
@@ -125,6 +152,7 @@ impl RequestBuilder {
         Ok(RequestBuilder {
             builder: self.builder.header(key, value)?,
             cookie_store: self.cookie_store,
+            timeout: self.timeout,
         })
     }
 
@@ -133,6 +161,7 @@ impl RequestBuilder {
         RequestBuilder {
             builder: self.builder.body(body),
             cookie_store: self.cookie_store,
+            timeout: self.timeout,
         }
     }
 
@@ -141,6 +170,7 @@ impl RequestBuilder {
         Ok(RequestBuilder {
             builder: self.builder.form(form)?,
             cookie_store: self.cookie_store,
+            timeout: self.timeout,
         })
     }
 
@@ -167,7 +197,9 @@ impl RequestBuilder {
             }
         }
 
-        let res = c.execute(req).await?;
+        let upload_secs = req.body().content_length().unwrap_or(0) / MIN_UPLOAD_SPEED;
+        let limit = self.timeout + Duration::from_secs(upload_secs);
+        let res = or_timeout(limit, c.execute(req)).await?;
         for (k, v) in res.headers() {
             if k == http::header::SET_COOKIE
                 && let Ok(v) = v.to_str()
@@ -179,7 +211,45 @@ impl RequestBuilder {
                 }
             }
         }
-        Ok(res)
+        Ok(Response {
+            res,
+            timeout: self.timeout,
+        })
+    }
+}
+
+/// A [`cyper::Response`] whose body reads time out when the server stops sending.
+pub struct Response {
+    res: cyper::Response,
+    timeout: Duration,
+}
+
+impl std::ops::Deref for Response {
+    type Target = cyper::Response;
+
+    fn deref(&self) -> &Self::Target {
+        &self.res
+    }
+}
+
+impl Response {
+    /// Read a whole page.
+    pub async fn text(self) -> cyper::Result<String> {
+        or_timeout(self.timeout, self.res.text()).await
+    }
+
+    /// Read the whole body, however long it takes, as long as data keeps coming.
+    pub async fn bytes(mut self) -> cyper::Result<bytes::Bytes> {
+        let mut data = Vec::new();
+        while let Some(chunk) = self.chunk().await? {
+            data.extend_from_slice(&chunk);
+        }
+        Ok(data.into())
+    }
+
+    /// Read the next piece of the body, or `None` at the end.
+    pub async fn chunk(&mut self) -> cyper::Result<Option<bytes::Bytes>> {
+        or_timeout(self.timeout, self.res.try_next()).await
     }
 }
 
@@ -306,5 +376,113 @@ mod tests {
         assert!(path.exists(), "cookie file should be created");
 
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Start a server that reads one request, then lets `answer` do the rest. Returns a
+    /// client that gives up after `timeout`, and the server's address.
+    fn client_and_server(
+        timeout: Duration,
+        answer: impl FnOnce(&mut std::net::TcpStream) + Send + 'static,
+    ) -> (Client, String) {
+        use std::io::Read as _;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0; 64 * 1024];
+            let mut expected = None;
+            while expected.is_none_or(|len| request.len() < len) {
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0);
+                request.extend_from_slice(&buf[..n]);
+                if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&request[..end]).to_lowercase();
+                    let body_len: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length: "))
+                        .map_or(0, |v| v.parse().unwrap());
+                    expected = Some(end + 4 + body_len);
+                }
+            }
+            answer(&mut stream);
+            // keep the connection open until the client gives up
+            let _ = stream.read(&mut buf);
+        });
+
+        let mut client = Client::from_cyper(cyper::Client::builder().no_proxy().build().unwrap());
+        client.timeout = timeout;
+        (client, url)
+    }
+
+    /// Fail instead of hanging the test run when a timeout does not work.
+    async fn no_hang<T>(fut: impl Future<Output = T>) -> T {
+        compio::time::timeout(Duration::from_secs(5), fut)
+            .await
+            .expect("still waiting after 5 seconds")
+    }
+
+    #[compio::test]
+    async fn gives_up_when_the_server_never_answers() {
+        let (client, url) = client_and_server(Duration::from_millis(100), |_| {});
+
+        let r = no_hang(client.get(url).unwrap().send()).await;
+
+        assert!(matches!(r, Err(cyper::Error::Timeout)));
+    }
+
+    #[compio::test]
+    async fn gives_up_when_the_body_stalls() {
+        for read_as_text in [true, false] {
+            let (client, url) = client_and_server(Duration::from_millis(100), |stream| {
+                use std::io::Write as _;
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n12345")
+                    .unwrap();
+            });
+            let res = no_hang(client.get(url).unwrap().send()).await.unwrap();
+
+            let r = if read_as_text {
+                no_hang(res.text()).await.map(|_| ())
+            } else {
+                no_hang(res.bytes()).await.map(|_| ())
+            };
+
+            assert!(matches!(r, Err(cyper::Error::Timeout)));
+        }
+    }
+
+    #[compio::test]
+    async fn slow_download_continues_while_data_keeps_coming() {
+        // 12 bytes, one every 50ms: longer in total than the timeout
+        let (client, url) = client_and_server(Duration::from_millis(500), |stream| {
+            use std::io::Write as _;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n")
+                .unwrap();
+            for b in b"slow but ok!" {
+                std::thread::sleep(Duration::from_millis(50));
+                stream.write_all(&[*b]).unwrap();
+            }
+        });
+        let res = no_hang(client.get(url).unwrap().send()).await.unwrap();
+
+        assert_eq!(no_hang(res.bytes()).await.unwrap(), "slow but ok!");
+    }
+
+    #[compio::test]
+    async fn large_upload_gets_more_time() {
+        // 32 KB allow 2 more seconds; the server answers after 300ms
+        let (client, url) = client_and_server(Duration::from_millis(100), |stream| {
+            use std::io::Write as _;
+            std::thread::sleep(Duration::from_millis(300));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        });
+        let upload = client.post(url).unwrap().body(vec![0; 32 * 1024]);
+
+        assert!(no_hang(upload.send()).await.unwrap().status().is_success());
     }
 }
