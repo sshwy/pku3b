@@ -310,7 +310,7 @@ pub struct CourseVideo {
 }
 
 impl CourseVideo {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "video-download"))]
     pub(crate) fn new_for_test(client: Client, pl_url: url::Url, pl_raw: &str) -> Self {
         let pl_raw = pl_raw.as_bytes().to_vec();
         let (_, playlist) = m3u8_rs::parse_playlist(&pl_raw).unwrap();
