@@ -874,144 +874,13 @@ impl Course {
         );
 
         let dom = self.client.bb_coursepage(&self.meta.id).await?;
-        let container_selector =
-            Selector::parse(".vtbegenerated, #content_listContainer, div.content, div.clearfix")
-                .unwrap();
-        let h3_selector = Selector::parse("h3").unwrap();
-
-        let mut parsed_announcements = Vec::new();
-
-        for container in dom.select(&container_selector) {
-            let h3_elements = container.select(&h3_selector).collect::<Vec<_>>();
-
-            if !h3_elements.is_empty() {
-                for h3 in h3_elements {
-                    let title = h3.text().collect::<String>().trim().to_string();
-
-                    if title.is_empty()
-                        || title.contains("课程")
-                        || title.contains("学期")
-                        || title == "我的小组"
-                        || title == "公告"
-                        || title.contains("查看选项")
-                        || title.contains("菜单管理")
-                    {
-                        continue;
-                    }
-
-                    let mut sibling = h3.next_sibling();
-                    let mut content = String::new();
-                    let mut time = String::new();
-
-                    for _ in 0..10 {
-                        let Some(sib) = sibling else {
-                            break;
-                        };
-
-                        if let Some(elem) = sib.value().as_element() {
-                            let el_ref = scraper::ElementRef::wrap(sib).unwrap();
-                            let tag = elem.name();
-
-                            if tag == "h3" {
-                                break;
-                            }
-
-                            let text = el_ref.text().collect::<String>();
-                            if tag == "p" && text.contains("发布") {
-                                time = text.trim().to_string();
-                            } else if (tag == "div" || tag == "p") && !text.trim().is_empty() {
-                                if !content.is_empty() {
-                                    content.push('\n');
-                                }
-                                content.push_str(&text);
-                            }
-                        }
-
-                        sibling = sib.next_sibling();
-                    }
-
-                    parsed_announcements.push((title, content, time));
-                }
-            } else {
-                let content = container.text().collect::<String>().trim().to_string();
-                let time = container
-                    .select(&Selector::parse("p").unwrap())
-                    .next()
-                    .map(|el| el.text().collect::<String>().trim().to_string())
-                    .unwrap_or_default();
-
-                let lower_content = content.to_lowercase();
-                if lower_content.contains("var json")
-                    || lower_content.contains("查看选项")
-                    || lower_content.contains("菜单管理")
-                {
-                    continue;
-                }
-
-                if !content.is_empty() && content.len() > 10 {
-                    let title = content.chars().take(20).collect::<String>();
-                    let title = if content.chars().count() > 20 {
-                        format!("{title}...")
-                    } else {
-                        title
-                    };
-                    parsed_announcements.push((title, content, time));
-                }
-            }
-        }
-
-        let mut announcements = Vec::new();
-        let mut seen_titles = HashSet::new();
-
-        for (idx, (title, content, time)) in parsed_announcements.iter().enumerate() {
-            if title.is_empty() || title.len() < 5 {
-                continue;
-            }
-
-            let course_name = self.meta.name();
-            if title.starts_with(course_name) || title.contains("学期") || title == "公告" {
-                continue;
-            }
-
-            let content_clean = content.trim();
-            if content_clean.starts_with(course_name) && content_clean.len() < 50 {
-                continue;
-            }
-
-            let dedup_key = announcement_dedup_key(title, content, time);
-            if !seen_titles.insert(format!("{}:{dedup_key}", self.meta.id)) {
-                continue;
-            }
-
-            let id = format!("{}_{}", self.meta.id, idx);
-            let content_data = CourseContentData {
-                id: id.clone(),
-                title: title.clone(),
-                kind: CourseContentKind::Announcement,
-                has_link: false,
-                descriptions: if !content.is_empty() {
-                    content
-                        .lines()
-                        .map(str::trim)
-                        .filter(|line| !line.is_empty())
-                        .map(ToOwned::to_owned)
-                        .collect()
-                } else {
-                    vec![]
-                },
-                attachments: vec![],
-                time: if !time.is_empty() {
-                    Some(time.clone())
-                } else {
-                    None
-                },
-            };
-
-            announcements.push(CourseAnnouncementHandle {
+        let announcements: Vec<_> = parse_announcements(&dom)
+            .into_iter()
+            .map(|data| CourseAnnouncementHandle {
                 course: self.meta.clone(),
-                content: Arc::new(content_data),
-            });
-        }
+                content: Arc::new(data),
+            })
+            .collect();
 
         log::info!(
             "found {} announcements for course {}",
@@ -1021,6 +890,17 @@ impl Course {
 
         Ok(announcements)
     }
+}
+
+/// 解析课程公告页，列表中每个 `li` 是一条公告。没有公告的课程页面上没有这个列表。
+fn parse_announcements(dom: &scraper::Html) -> Vec<CourseContentData> {
+    dom.select(&Selector::parse("#announcementList > li").unwrap())
+        .filter_map(|li| {
+            CourseContentData::from_announcement(li)
+                .inspect_err(|e| log::warn!("CourseContentData::from_announcement error: {e}"))
+                .ok()
+        })
+        .collect()
 }
 
 /// 从一批内容页中收集新内容，并把其中带链接的内容加入 `probe_ids`。
@@ -1287,20 +1167,11 @@ fn collect_text(element: scraper::ElementRef) -> String {
     text_content
 }
 
-fn normalize_compact_text(s: &str) -> String {
-    s.chars().filter(|c| !c.is_whitespace()).collect()
-}
-
-fn announcement_dedup_key(title: &str, content: &str, time: &str) -> String {
-    let title = normalize_compact_text(title);
-    let content = normalize_compact_text(content);
-    let time = normalize_compact_text(time);
-
-    if content.is_empty() {
-        format!("{title}|{time}")
-    } else {
-        format!("{title}|{time}|{content}")
-    }
+fn starts_new_line(tag: &str) -> bool {
+    matches!(
+        tag,
+        "br" | "p" | "div" | "li" | "tr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+    )
 }
 
 impl CourseContentData {
@@ -1387,6 +1258,54 @@ impl CourseContentData {
             descriptions,
             attachments,
             time: None,
+        })
+    }
+
+    fn from_announcement(li: scraper::ElementRef<'_>) -> anyhow::Result<Self> {
+        let id = li.attr("id").context("announcement id not found")?;
+        let title = li
+            .select(&Selector::parse("h3").unwrap())
+            .next()
+            .context("announcement title not found")?
+            .text()
+            .collect::<String>();
+
+        let mut time = None;
+        let mut descriptions = Vec::new();
+        // 正文里可能粘贴了教学网页面的 HTML，带有同名的 class，所以只取直接子元素
+        let parts = Selector::parse(":scope > .details, :scope > .announcementInfo").unwrap();
+        for div in li.select(&parts) {
+            // 段落之间不一定有换行符，丢掉标签会把两行粘在一起
+            let text = div
+                .descendants()
+                .filter_map(|n| match n.value() {
+                    scraper::Node::Text(t)
+                        if n.parent()
+                            .and_then(scraper::ElementRef::wrap)
+                            .is_none_or(|e| e.value().name() != "script") =>
+                    {
+                        Some(&**t)
+                    }
+                    scraper::Node::Element(e) if starts_new_line(e.name()) => Some("\n"),
+                    _ => None,
+                })
+                .collect::<String>();
+            for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                match line.strip_prefix("发布时间:") {
+                    Some(t) if time.is_none() => time = Some(t.trim().to_owned()),
+                    _ => descriptions.push(line.to_owned()),
+                }
+            }
+        }
+
+        Ok(CourseContentData {
+            id: id.to_owned(),
+            title: title.trim().to_owned(),
+            kind: CourseContentKind::Announcement,
+            has_link: false,
+            descriptions,
+            attachments: vec![],
+            time,
         })
     }
 }
@@ -1703,7 +1622,7 @@ impl CourseAssignment {
 
     /// Try to parse the deadline string into a NaiveDateTime.
     pub fn deadline(&self) -> Option<chrono::DateTime<chrono::Local>> {
-        let naive_dt = parse_deadline(self.data.deadline.as_deref()?)?;
+        let naive_dt = parse_datetime(self.data.deadline.as_deref()?)?;
         // `earliest` is None only for times skipped by a DST transition
         chrono::Local.from_local_datetime(&naive_dt).earliest()
     }
@@ -1744,6 +1663,11 @@ impl CourseAnnouncementHandle {
 
     pub fn time(&self) -> Option<&str> {
         self.content.time.as_deref()
+    }
+
+    /// 发布时间
+    pub fn published_at(&self) -> Option<chrono::NaiveDateTime> {
+        parse_datetime(self.time()?)
     }
 
     pub fn descriptions(&self) -> &[String] {
@@ -1792,11 +1716,13 @@ pub fn get_mime_type(extension: &str) -> &str {
         .unwrap_or("application/octet-stream")
 }
 
-/// 解析教学网的截止时间，如 `2026年11月25日 星期三 下午11:59`
-fn parse_deadline(d: &str) -> Option<chrono::NaiveDateTime> {
-    let re =
-        regex::Regex::new(r"(\d{4})年(\d{1,2})月(\d{1,2})日 星期. (上午|下午)(\d{1,2}):(\d{1,2})")
-            .unwrap();
+/// 解析教学网显示的时间，如 `2026年11月25日 星期三 下午11:59`（截止时间）、
+/// `2026年9月8日 星期二 下午05时14分40秒 CST`（公告）
+fn parse_datetime(d: &str) -> Option<chrono::NaiveDateTime> {
+    let re = regex::Regex::new(
+        r"(\d{4})年(\d{1,2})月(\d{1,2})日 星期. (上午|下午)(\d{1,2})[:时](\d{1,2})",
+    )
+    .unwrap();
 
     let caps = re.captures(d)?;
     let year: i32 = caps[1].parse().ok()?;
@@ -2054,25 +1980,88 @@ mod tests {
         assert_eq!(get_mime_type("unknown"), "application/octet-stream");
     }
 
-    #[test]
-    fn test_announcement_dedup_key_empty_content_not_collapsed() {
-        let k1 = announcement_dedup_key("标题 A", "", "2026-04-04");
-        let k2 = announcement_dedup_key("标题 B", "", "2026-04-04");
+    /// 课程公告页，结构与教学网一致，内容是编的
+    const ANNOUNCEMENT_PAGE: &str = r#"
+        <div class="clearfix"><h3>力学(26-27学年第1学期)</h3></div>
+        <div class="clearfix"><h3>我的小组</h3></div>
+        <div id="content"><h2 class="hideoff">查看选项</h2>
+        <div class="container clearfix" id="containerdiv"><form id="announcementForm">
+        <ul id="announcementList" class="announcementList announcementList-read">
+          <li class="clearfix" id="_3_1">
+            <h3 class="item">
+              力学期末考试安排</h3>
+            <div class="details">
+              <p><span>发布时间: 2026年12月23日 星期三 上午09时32分26秒 CST</span></p>
+              <p><div class="vtbegenerated">
+                <p>各位同学：</p><script>var json = {"a": 1};</script>
+                <p>地点：<strong>二教</strong>405<br>时间：上午8:30</p><p>请带：</p><ul><li>学生证</li><li>计算器</li></ul>
+                <div class="details">附：考场规则</div>
+              </div></p>
+            </div>
+            <div class="announcementInfo">
+              <p><span>发帖者:</span> 张三</p>
+              <p><span>发布至:</span> 力学(26-27学年第1学期)</p>
+            </div>
+          </li>
+          <li class="clearfix" id="_2_1">
+            <h3 class="item">课程通知</h3>
+            <div class="details">
+              <p><span>发布时间: 2026年9月8日 星期二 下午05时14分40秒 CST</span></p>
+              <p></p>
+              <p><span>课程链接</span><a href="/x">/教学内容/课件</a></p>
+            </div>
+            <div class="announcementInfo"><p><span>发帖者:</span> 张三</p></div>
+          </li>
+        </ul></form></div></div>
+    "#;
 
-        assert_ne!(k1, k2);
+    #[test]
+    fn announcement_list_has_each_announcement_once() {
+        let dom = scraper::Html::parse_document(ANNOUNCEMENT_PAGE);
+
+        let titles: Vec<_> = parse_announcements(&dom)
+            .into_iter()
+            .map(|a| a.title)
+            .collect();
+
+        assert_eq!(titles, ["力学期末考试安排", "课程通知"]);
     }
 
     #[test]
-    fn test_announcement_dedup_key_whitespace_insensitive() {
-        let k1 = announcement_dedup_key("标题 A", "正文 内容", "发布时间 10:00");
-        let k2 = announcement_dedup_key("标题A", "正文内容", "发布时间10:00");
+    fn announcement_keeps_page_id_time_and_text() {
+        let dom = scraper::Html::parse_document(ANNOUNCEMENT_PAGE);
 
-        assert_eq!(k1, k2);
+        let list = parse_announcements(&dom);
+
+        assert_eq!(list[0].id, "_3_1");
+        assert_eq!(
+            list[0].time.as_deref(),
+            Some("2026年12月23日 星期三 上午09时32分26秒 CST")
+        );
+        assert_eq!(
+            list[0].descriptions,
+            [
+                "各位同学：",
+                "地点：二教405",
+                "时间：上午8:30",
+                "请带：",
+                "学生证",
+                "计算器",
+                "附：考场规则",
+                "发帖者: 张三",
+                "发布至: 力学(26-27学年第1学期)"
+            ]
+        );
+        // 没有正文，只有课程链接
+        assert_eq!(
+            list[1].descriptions,
+            ["课程链接/教学内容/课件", "发帖者: 张三"]
+        );
     }
 
     #[test]
-    fn parses_twelve_hour_deadlines() {
-        let at = |d: &str| parse_deadline(d).map(|t| t.format("%Y-%m-%d %H:%M").to_string());
+    fn parses_twelve_hour_times() {
+        let at = |d: &str| parse_datetime(d).map(|t| t.format("%Y-%m-%d %H:%M").to_string());
         assert_eq!(
             at("2026年11月25日 星期三 上午9:05").as_deref(),
             Some("2026-11-25 09:05")
@@ -2088,6 +2077,11 @@ mod tests {
         assert_eq!(
             at("2026年11月25日 星期三 下午11:59").as_deref(),
             Some("2026-11-25 23:59")
+        );
+        // 公告的发布时间
+        assert_eq!(
+            at("2026年9月8日 星期二 下午05时14分40秒 CST").as_deref(),
+            Some("2026-09-08 17:14")
         );
         assert_eq!(at("无截止日期"), None);
     }

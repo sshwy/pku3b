@@ -114,7 +114,7 @@ pub async fn list(
     otp_code: String,
 ) -> anyhow::Result<()> {
     let courses = get_courses_and_announcements(ctx, force, cur_term, otp_code).await?;
-    let all_announcements = courses
+    let mut all_announcements = courses
         .iter()
         .flat_map(|(course, announcements)| {
             announcements.iter().map(move |announcement| {
@@ -123,8 +123,8 @@ pub async fn list(
         })
         .collect::<Vec<_>>();
 
-    let announcements = sort_announcements_owned(all_announcements);
-    list_brief(announcements).await
+    all_announcements.sort_by_cached_key(|(_, _, a)| std::cmp::Reverse(a.published_at()));
+    list_brief(all_announcements).await
 }
 
 async fn list_brief(items: Vec<(Course, String, CourseAnnouncementHandle)>) -> anyhow::Result<()> {
@@ -173,28 +173,6 @@ pub async fn show(
     Ok(())
 }
 
-fn sort_announcements_owned(
-    mut items: Vec<(Course, String, CourseAnnouncementHandle)>,
-) -> Vec<(Course, String, CourseAnnouncementHandle)> {
-    items.sort_by(|a, b| match (b.2.time(), a.2.time()) {
-        (Some(time_b), Some(time_a)) => time_b.cmp(time_a),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => std::cmp::Ordering::Equal,
-    });
-    items
-}
-
-fn sort_announcements_items(mut items: Vec<AnnouncementListItem>) -> Vec<AnnouncementListItem> {
-    items.sort_by(|a, b| match (b.2.time(), a.2.time()) {
-        (Some(time_b), Some(time_a)) => time_b.cmp(time_a),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => std::cmp::Ordering::Equal,
-    });
-    items
-}
-
 fn write_announcement_detail(
     buf: &mut Vec<u8>,
     id: &str,
@@ -239,7 +217,7 @@ async fn fetch_announcements(
 ) -> anyhow::Result<Vec<AnnouncementListItem>> {
     let courses = get_courses_and_announcements(ctx, force, cur_term, otp_code).await?;
 
-    let mut all_announcements = courses
+    let all_announcements = courses
         .into_iter()
         .flat_map(|(course, announcements)| {
             let course = Arc::new(course);
@@ -249,6 +227,5 @@ async fn fetch_announcements(
         })
         .collect::<Vec<_>>();
 
-    all_announcements = sort_announcements_items(all_announcements);
     Ok(all_announcements)
 }
