@@ -198,7 +198,7 @@ impl LowLevelClient {
     pub async fn bb_course_assignment_uploaddata(
         &self,
         body: multipart::MultipartBuilder<'_>,
-    ) -> anyhow::Result<cyper::Response> {
+    ) -> anyhow::Result<crate::http::Response> {
         let boundary = body.boundary().to_owned();
         let body = body.build().context("build multipart form body")?;
 

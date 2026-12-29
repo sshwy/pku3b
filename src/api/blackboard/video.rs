@@ -294,7 +294,7 @@ pub enum CourseVideoSource {
     Mp4 {
         course_name: String,
         title: String,
-        response: cyper::Response,
+        response: crate::http::Response,
     },
 }
 

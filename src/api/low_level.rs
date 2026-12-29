@@ -73,7 +73,7 @@ impl LowLevelClient {
     }
 
     /// 利用 [`convert_uri`] 将 uri 自动补全，然后发送请求.
-    pub async fn get_by_uri(&self, uri: &str) -> anyhow::Result<cyper::Response> {
+    pub async fn get_by_uri(&self, uri: &str) -> anyhow::Result<crate::http::Response> {
         let url = convert_uri(uri)?;
         log::trace!("GET {}", crate::http::log_url(&url));
         let res = self
