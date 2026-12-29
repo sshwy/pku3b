@@ -783,19 +783,10 @@ impl CourseHandle {
         &self.meta.long_title
     }
 
-    pub async fn _get(&self) -> anyhow::Result<HashMap<String, String>> {
+    pub async fn _get(&self) -> anyhow::Result<Vec<(String, String)>> {
         let dom = self.client.bb_coursepage(&self.meta.id).await?;
 
-        let entries = dom
-            .select(&Selector::parse("#courseMenuPalette_contents > li > a").unwrap())
-            .map(|a| {
-                let text = a.text().collect::<String>();
-                let href = a.value().attr("href").unwrap();
-                Ok((text, href.to_owned()))
-            })
-            .collect::<anyhow::Result<HashMap<_, _>>>()?;
-
-        Ok(entries)
+        Ok(parse_course_menu(&dom))
     }
 
     pub async fn get(&self) -> anyhow::Result<Course> {
@@ -816,11 +807,25 @@ impl CourseHandle {
     }
 }
 
+/// 解析课程页左侧菜单，按页面上的顺序返回 `(名称, 链接)`，名称可能重复
+fn parse_course_menu(dom: &scraper::Html) -> Vec<(String, String)> {
+    dom.select(&Selector::parse("#courseMenuPalette_contents > li > a").unwrap())
+        .filter_map(|a| {
+            let text = a.text().collect::<String>();
+            let Some(href) = a.attr("href") else {
+                log::warn!("skipping menu entry without link: {text}");
+                return None;
+            };
+            Some((text, href.to_owned()))
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone)]
 pub struct Course {
     client: Client,
     meta: Arc<CourseMeta>,
-    entries: HashMap<String, String>,
+    entries: Vec<(String, String)>,
 }
 
 impl Course {
@@ -837,8 +842,8 @@ impl Course {
             self.client.clone(),
             self.meta.clone(),
             self.entries()
-                .values()
-                .filter_map(|uri| {
+                .iter()
+                .filter_map(|(_, uri)| {
                     let url = low_level::convert_uri(uri).ok()?.into_url().ok()?;
                     if !low_level::blackboard::LIST_CONTENT.ends_with(url.path()) {
                         return None;
@@ -860,7 +865,7 @@ impl Course {
         }
     }
 
-    pub fn entries(&self) -> &HashMap<String, String> {
+    pub fn entries(&self) -> &[(String, String)] {
         &self.entries
     }
 
@@ -1094,9 +1099,12 @@ impl std::error::Error for IncompleteContents {}
 
 impl CourseContentStream {
     fn new(client: Client, course: Arc<CourseMeta>, probe_ids: Vec<String>) -> Self {
-        // implicitly deduplicate probe_ids
-        let visited_ids = HashSet::from_iter(probe_ids);
-        let probe_ids = visited_ids.iter().cloned().collect();
+        // deduplicate probe_ids, keeping their order
+        let mut visited_ids = HashSet::new();
+        let probe_ids = probe_ids
+            .into_iter()
+            .filter(|id| visited_ids.insert(id.clone()))
+            .collect();
         Self {
             batch_size: 8,
             client,
@@ -1107,10 +1115,14 @@ impl CourseContentStream {
             num_failed: 0,
         }
     }
+    /// 按加入的顺序取出下一批要加载的内容页
+    fn next_ids(&mut self) -> Vec<String> {
+        let n = self.probe_ids.len().min(self.batch_size);
+        self.probe_ids.drain(..n).collect()
+    }
+
     pub async fn next_batch(&mut self) -> Option<Vec<CourseContentData>> {
-        let ids = self
-            .probe_ids
-            .split_off(self.probe_ids.len().saturating_sub(self.batch_size));
+        let ids = self.next_ids();
         if ids.is_empty() {
             return None;
         }
@@ -1125,8 +1137,8 @@ impl CourseContentStream {
         let (contents, failed) = collect_batch(pages, &mut self.visited_ids, &mut self.probe_ids);
         for id in failed {
             if self.retried_ids.insert(id.clone()) {
-                // 放到队首，最后再重试一次
-                self.probe_ids.insert(0, id);
+                // 放到队尾，晚点再重试一次
+                self.probe_ids.push(id);
             } else {
                 log::warn!("give up content page {id} after retry");
                 self.num_failed += 1;
@@ -1939,6 +1951,61 @@ mod tests {
     fn parse_courses_fails_when_no_course_found() {
         let dom = scraper::Html::parse_document(r#"<div class="portlet"></div>"#);
         assert!(parse_courses(&dom).is_err());
+    }
+
+    #[compio::test]
+    async fn content_pages_follow_the_course_menu() {
+        // 两个「作业」同名，「旧课件」和「课件」指向同一页，「课程公告」不是内容页
+        let menu = [
+            ("教学大纲", "listContent.jsp?content_id=_16_1"),
+            ("课程公告", "announcement?method=search"),
+            ("课件", "listContent.jsp?content_id=_13_1"),
+            ("作业", "listContent.jsp?content_id=_18_1"),
+            ("作业", "listContent.jsp?content_id=_11_1"),
+            ("参考资料", "listContent.jsp?content_id=_15_1"),
+            ("旧课件", "listContent.jsp?content_id=_13_1"),
+            ("实验", "listContent.jsp?content_id=_12_1"),
+        ]
+        .map(|(name, page)| {
+            format!(r#"<li><a href="/webapps/blackboard/content/{page}">{name}</a></li>"#)
+        })
+        .concat();
+        let dom = scraper::Html::parse_document(&format!(
+            r#"<ul id="courseMenuPalette_contents"><li><a>没有链接</a></li>{menu}</ul>"#
+        ));
+        let course = Course {
+            client: Client::builder().build().await.unwrap(),
+            meta: Arc::new(CourseMeta {
+                id: "_1_1".to_owned(),
+                long_title: "力学".to_owned(),
+                is_current: true,
+            }),
+            entries: parse_course_menu(&dom),
+        };
+
+        assert_eq!(
+            course.content_stream().probe_ids,
+            ["_16_1", "_13_1", "_18_1", "_11_1", "_15_1", "_12_1"]
+        );
+    }
+
+    #[compio::test]
+    async fn content_pages_beyond_one_batch_keep_their_order() {
+        let ids: Vec<_> = (1..=20).map(|i| format!("_{i}_1")).collect();
+        let course = Arc::new(CourseMeta {
+            id: "_1_1".to_owned(),
+            long_title: "力学".to_owned(),
+            is_current: true,
+        });
+        let client = Client::builder().build().await.unwrap();
+        let mut stream = CourseContentStream::new(client, course, ids.clone());
+
+        let loaded: Vec<_> = std::iter::repeat_with(|| stream.next_ids())
+            .take_while(|batch| !batch.is_empty())
+            .flatten()
+            .collect();
+
+        assert_eq!(loaded, ids);
     }
 
     fn content_li(alt: &str, id: &str, href: &str, details: &str) -> String {
