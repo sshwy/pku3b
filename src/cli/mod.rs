@@ -336,36 +336,55 @@ async fn command_init(ctx: &CommandCtx<'_>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 列出 `dir` 中名字符合 `is_ours` 的文件和目录，`dir` 不存在时返回空
+fn list_entries(
+    dir: &std::path::Path,
+    is_ours: fn(&str) -> bool,
+) -> std::io::Result<Vec<std::fs::DirEntry>> {
+    if !dir.exists() {
+        return Ok(vec![]);
+    }
+    let mut entries = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+    entries.retain(|e| e.file_name().to_str().is_some_and(is_ours));
+    Ok(entries)
+}
+
+/// 统计缓存占用的字节数，`dry_run` 为 false 时同时删除。只处理 pku3b 自己写入的文件。
+async fn clean_cache(cache_dir: &std::path::Path, dry_run: bool) -> anyhow::Result<u64> {
+    let video_dir = cache_dir.join(utils::VIDEO_DOWNLOAD_DIR);
+    // 先列完再删，有的文件系统一边遍历一边删会漏
+    let mut entries = list_entries(cache_dir, utils::is_cache_file)?;
+    entries.extend(list_entries(&video_dir, utils::is_hash)?);
+
+    let mut total_bytes = 0;
+    for entry in entries {
+        let path = entry.path();
+        total_bytes += entry.metadata()?.len();
+        if path.is_dir() {
+            let mut s = walkdir::walkdir(std::fs::read_dir(&path)?, false);
+            while let Some(e) = s.next().await {
+                total_bytes += e?.metadata()?.len();
+            }
+            if !dry_run {
+                std::fs::remove_dir_all(&path)?;
+            }
+        } else if !dry_run {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    if !dry_run {
+        // 只能删掉空目录，里面还有用户的文件时会失败，留着就好
+        let _ = std::fs::remove_dir(&video_dir);
+    }
+    Ok(total_bytes)
+}
+
 async fn command_cache_clean(dry_run: bool) -> anyhow::Result<()> {
     let cache_dir = utils::cache_dir();
     log::info!("Cache dir: '{}'", cache_dir.display());
     let sp = pbar::new_spinner();
     sp.set_message("scanning cache dir...");
-
-    let mut total_bytes = 0;
-    if cache_dir.exists() {
-        let d = std::fs::read_dir(&cache_dir)?;
-
-        let mut s = walkdir::walkdir(d, false);
-        while let Some(e) = s.next().await {
-            let e = e?;
-            #[cfg(unix)]
-            let s = {
-                use std::os::unix::fs::MetadataExt;
-                e.metadata()?.size()
-            };
-            #[cfg(windows)]
-            let s = {
-                use std::os::windows::fs::MetadataExt;
-                e.metadata()?.file_size()
-            };
-            total_bytes += s;
-        }
-
-        if !dry_run {
-            std::fs::remove_dir_all(&cache_dir)?;
-        }
-    }
+    let total_bytes = clean_cache(&cache_dir, dry_run).await?;
     drop(sp);
 
     let sizenum = total_bytes as f64 / 1024.0f64.powi(3);
@@ -481,5 +500,67 @@ mod tests {
             config::SecretBackend::Plaintext
         ));
         assert!(cfg.auto_supplement.is_none());
+    }
+
+    fn cache_test_dir(name: &str, files: &[&str]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("pku3b-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for f in files {
+            let path = dir.join(f);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "data").unwrap();
+        }
+        dir
+    }
+
+    #[compio::test]
+    async fn clean_cache_keeps_files_pku3b_did_not_write() {
+        let files = [
+            "with_cache-9f86d081884c7d65",
+            "ua-2300012345.json",
+            "video_download/e3b0c44298fc1c1/0.ts",
+            "thesis.pdf",
+            "photos/1.jpg",
+            "with_cache-notes.md",
+            "video_download/旅行.mp4",
+            "video_download/2026/1.mp4",
+        ];
+        let dir = cache_test_dir("clean-cache", &files);
+
+        let r = clean_cache(&dir, false).await;
+
+        let left = files.map(|f| dir.join(f).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        r.unwrap();
+        assert_eq!(left, [false, false, false, true, true, true, true, true]);
+    }
+
+    #[compio::test]
+    async fn clean_cache_leaves_nothing_of_pku3b_behind() {
+        let files = [
+            "with_cache-9f86d081884c7d65",
+            "video_download/e3b0c44298fc1c1/0.ts",
+        ];
+        let dir = cache_test_dir("clean-cache-all", &files);
+
+        let r = clean_cache(&dir, false).await;
+
+        let left = std::fs::read_dir(&dir).unwrap().count();
+        let _ = std::fs::remove_dir_all(&dir);
+        r.unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[compio::test]
+    async fn cache_size_ignores_files_pku3b_did_not_write() {
+        let files = ["with_cache-9f86d081884c7d65", "thesis.pdf"];
+        let dir = cache_test_dir("cache-size", &files);
+
+        let size = clean_cache(&dir, true).await;
+
+        let left = files.map(|f| dir.join(f).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(size.unwrap(), 4);
+        assert_eq!(left, [true, true]);
     }
 }
