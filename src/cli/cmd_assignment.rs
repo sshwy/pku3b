@@ -35,7 +35,7 @@ enum AssignmentCommands {
     /// 如果没有指定作业 ID，则会启用交互式模式，列出所有作业供用户选择
     #[command(visible_alias("down"))]
     Download {
-        /// (Optionl) 作业 ID (ID 形如 `f4f30444c7485d49`, 可通过 `pku3b assignment list` 查看)
+        /// (Optional) 作业 ID (ID 形如 `f4f30444c7485d49`, 可通过 `pku3b assignment list -a` 查看)
         #[arg(group = "download-type")]
         id: Option<String>,
         /// 文件下载目录 (支持相对路径)
@@ -319,7 +319,8 @@ pub async fn download(
     cur_term: bool,
     otp_code: String,
 ) -> anyhow::Result<()> {
-    let items = fetch_assignments(ctx, force, all, cur_term, otp_code).await?;
+    // 按 ID 查找时包含已完成的作业
+    let items = fetch_assignments(ctx, force, all || id.is_some(), cur_term, otp_code).await?;
     let a = match id {
         Some(id) => match items.into_iter().find(|x| x.1 == id) {
             Some(r) => r,
