@@ -255,7 +255,7 @@ pub async fn download(
         let dest = outdir.join(&filename);
         println!("Downloading file {filename} to {}", dest.display());
         c.client()
-            .course_attachment_download(&uri, &dest, false)
+            .course_attachment_download(&uri, &outdir, &filename, false)
             .await
             .with_context(|| format!("download attachment '{filename}'"))?;
     }
@@ -273,11 +273,10 @@ pub async fn download(
         pb.tick();
 
         for (i, (name, uri)) in atts.iter().enumerate() {
-            let dest = outdir.join(crate::filename::sanitize(name));
             pb.set_message(format!("[{}/{tot}] downloading '{name}'...", i + 1));
-            log::info!("downloading attachment {name} to {}", dest.display());
+            log::info!("downloading attachment {name} to {}", outdir.display());
             c.client()
-                .course_attachment_download(uri, &dest, true)
+                .course_attachment_download(uri, &outdir, &crate::filename::sanitize(name), true)
                 .await
                 .with_context(|| format!("download attachment '{name}'"))?;
             pb.inc(1);

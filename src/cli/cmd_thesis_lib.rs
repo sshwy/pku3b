@@ -142,11 +142,10 @@ async fn download(
                     }
                 };
 
-                if save_image {
-                    let p = outdir.join(format!("{id}.jpg"));
-                    if let Err(e) = compio::fs::write(&p, data.clone()).await.0 {
-                        log::warn!("save image of page {id}: {e}")
-                    }
+                if save_image
+                    && let Err(e) = crate::filename::save_new(&outdir, &format!("{id}.jpg"), &data)
+                {
+                    log::warn!("save image of page {id}: {e}")
                 }
                 pb.inc(1);
                 (id, Some(data))
@@ -165,8 +164,37 @@ async fn download(
     #[cfg(feature = "thesislib-pdf")]
     {
         log::info!("converting to pdf...");
-        let pdf_path = outdir.join("output.pdf");
-        crate::pdf::images2pdf(&data, pdf_path)?;
+        save_pdf(&data, &outdir)?;
     }
     Ok(())
+}
+
+#[cfg(feature = "thesislib-pdf")]
+fn save_pdf(images: &[Option<bytes::Bytes>], outdir: &std::path::Path) -> anyhow::Result<()> {
+    let pdf = crate::pdf::images2pdf(images)?;
+    crate::filename::save_new(outdir, "output.pdf", &pdf)?;
+    Ok(())
+}
+
+#[cfg(all(test, feature = "thesislib-pdf"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn second_thesis_does_not_overwrite_the_first() {
+        let dir = std::env::temp_dir().join(format!("pku3b-thesis-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let read = |name: &str| std::fs::read(dir.join(name)).unwrap_or_default();
+
+        // 页数不同的两篇（都是空白页）
+        save_pdf(&[None], &dir).unwrap();
+        let first = read("output.pdf");
+        save_pdf(&[None, None], &dir).unwrap();
+
+        let (kept, second) = (read("output.pdf") == first, read("output (1).pdf"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(kept, "the first thesis was overwritten");
+        assert!(second.starts_with(b"%PDF"));
+    }
 }

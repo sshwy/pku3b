@@ -330,7 +330,7 @@ pku3b 支持通过 [Bark](https://apps.apple.com/cn/app/bark-customed-notificati
 
 - 📋 查看未完成的作业列表: `pku3b a ls`
 - 📋 查看全部作业列表: `pku3b a ls -a`
-- 📂 下载作业附件: `pku3b a down <ID>`: ID 请在作业列表中查看
+- 📂 下载作业附件: `pku3b a down <ID>`: ID 请在作业列表中查看。已有的文件不会被覆盖，内容不同就另存为 `名字 (1).pdf`
 - 📂 交互式下载作业附件: `pku3b a down`: ID 请在作业列表中查看
 - 📥 下载本人当前提交中的所有附件: `pku3b a down-sub <ID> -d ./submissions`。用 `pku3b a ls -a` 查找作业 ID，往期作业可加 `--all-term`。同名文件以编号区分。
 - 📤 提交作业: `pku3b a sb <ID> <PATH>`: PATH 为文件路径，可以是各种文件，例如 pdf、zip、txt 等等

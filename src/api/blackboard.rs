@@ -52,10 +52,12 @@ impl Client {
         })
     }
 
-    pub async fn course_attachment_download<P: AsRef<std::path::Path>>(
+    /// 下载附件，以 `name` 为名存到 `dir`，不覆盖已有文件（见 [`crate::filename::save_new`]）
+    pub async fn course_attachment_download(
         &self,
         uri: &str,
-        dest: P,
+        dir: &std::path::Path,
+        name: &str,
         redir: bool,
     ) -> anyhow::Result<()> {
         log::debug!("downloading attachment from {uri}");
@@ -72,8 +74,8 @@ impl Client {
         anyhow::ensure!(res.status().is_success(), "status not success");
 
         let rbody = res.bytes().await?;
-        let r = compio::fs::write(dest, rbody).await;
-        compio::buf::buf_try!(@try r);
+        crate::filename::save_new(dir, name, &rbody)
+            .with_context(|| format!("save {name} to {}", dir.display()))?;
         Ok(())
     }
 }
@@ -1634,10 +1636,11 @@ impl CourseAssignment {
     pub async fn download_attachment(
         &self,
         uri: &str,
-        dest: &std::path::Path,
+        dir: &std::path::Path,
+        name: &str,
     ) -> anyhow::Result<()> {
         self.client
-            .course_attachment_download(uri, dest, true)
+            .course_attachment_download(uri, dir, name, true)
             .await
     }
 }
@@ -1747,6 +1750,40 @@ fn parse_datetime(d: &str) -> Option<chrono::NaiveDateTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[compio::test]
+    async fn attachment_download_keeps_the_local_file() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(stream.read(&mut [0; 4096]).unwrap() > 0);
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\ntemplate",
+                )
+                .unwrap();
+        });
+        let dir = std::env::temp_dir().join(format!("pku3b-attachment-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 之前下载过，并且已经写上了答案
+        std::fs::write(dir.join("hw.docx"), "my answers").unwrap();
+
+        let client = Client::builder().build().await.unwrap();
+        client
+            .course_attachment_download(&format!("http://{addr}/hw.docx"), &dir, "hw.docx", false)
+            .await
+            .unwrap();
+        server.join().unwrap();
+
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+        let files = (read("hw.docx"), read("hw (1).docx"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(files, ("my answers".to_owned(), "template".to_owned()));
+    }
 
     #[test]
     fn attempt_file_ids_include_every_file_once() {
