@@ -10,6 +10,7 @@ use super::{Client, ClientInner, low_level};
 /// Builder for [`Client`].
 #[derive(Clone, Default)]
 pub struct ClientBuilder {
+    username: String,
     cache_ttl: Option<Duration>,
     download_artifact_ttl: Option<Duration>,
     http_client: Option<low_level::LowLevelClient>,
@@ -17,6 +18,12 @@ pub struct ClientBuilder {
 }
 
 impl ClientBuilder {
+    /// 当前账号，用来把缓存按账号分开（见 [`Client::with_cache`]）
+    pub fn username(mut self, username: &str) -> Self {
+        self.username = username.to_owned();
+        self
+    }
+
     pub fn cache_ttl(mut self, cache_ttl: Option<Duration>) -> Self {
         self.cache_ttl = cache_ttl;
         self
@@ -58,6 +65,7 @@ impl ClientBuilder {
         Ok(Client(
             ClientInner {
                 http_client,
+                username: self.username,
                 cache_ttl: self.cache_ttl,
                 download_artifact_ttl: self.download_artifact_ttl,
                 cookie_restore_path: self.cookie_restore_path,

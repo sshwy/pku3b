@@ -1,7 +1,6 @@
 use super::{Client, Course, CourseMeta};
 use crate::api::low_level;
 use crate::qs;
-use crate::utils::with_cache;
 #[cfg(feature = "video-download")]
 use crate::utils::{refresh_cache_bytes, with_cache_bytes};
 use anyhow::Context;
@@ -17,12 +16,13 @@ impl Course {
     pub async fn get_video_list(&self) -> anyhow::Result<Vec<CourseVideoHandle>> {
         log::info!("fetching video list for course {}", self.meta.title());
 
-        let videos = with_cache(
-            &format!("Course::get_video_list_{}", self.meta.id),
-            self.client.cache_ttl(),
-            self._get_video_list(),
-        )
-        .await?;
+        let videos = self
+            .client
+            .with_cache(
+                &format!("Course::get_video_list_{}", self.meta.id),
+                self._get_video_list(),
+            )
+            .await?;
 
         let videos = videos
             .into_iter()

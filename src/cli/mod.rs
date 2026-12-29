@@ -170,8 +170,9 @@ impl clap::ValueEnum for DualDegree {
 
 async fn build_client(enable_cache: bool, username: &str) -> anyhow::Result<api::Client> {
     utils::remove_legacy_session_file(&utils::cache_dir());
-    let mut builder =
-        api::Client::builder().cookie_restore_path(Some(utils::user_agent_data_path(username)));
+    let mut builder = api::Client::builder()
+        .username(username)
+        .cookie_restore_path(Some(utils::user_agent_data_path(username)));
     if enable_cache {
         builder = builder
             .cache_ttl(Some(std::time::Duration::from_hours(1)))
