@@ -83,12 +83,10 @@ async fn get_contents(
         Ok(contents)
     };
 
-    let data = match utils::with_cache(
-        &format!("course_contents_of_{}", c.meta().id()),
-        c.client().cache_ttl(),
-        fut,
-    )
-    .await
+    let data = match c
+        .client()
+        .with_cache(&format!("course_contents_of_{}", c.meta().id()), fut)
+        .await
     {
         Ok(data) => data,
         Err(e) => {

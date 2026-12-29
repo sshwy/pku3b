@@ -155,12 +155,10 @@ impl Blackboard {
     pub async fn get_courses(&self, only_current: bool) -> anyhow::Result<Vec<CourseHandle>> {
         log::info!("fetching courses...");
 
-        let courses = with_cache(
-            "Blackboard::_get_courses",
-            self.client.cache_ttl(),
-            self._get_courses(),
-        )
-        .await?;
+        let courses = self
+            .client
+            .with_cache("Blackboard::_get_courses", self._get_courses())
+            .await?;
 
         let mut courses = courses
             .into_iter()
@@ -803,12 +801,10 @@ impl CourseHandle {
     pub async fn get(&self) -> anyhow::Result<Course> {
         log::info!("fetching course {}", self.meta.title());
 
-        let entries = with_cache(
-            &format!("CourseHandle::_get_{}", self.meta.id),
-            self.client.cache_ttl(),
-            self._get(),
-        )
-        .await?;
+        let entries = self
+            .client
+            .with_cache(&format!("CourseHandle::_get_{}", self.meta.id), self._get())
+            .await?;
 
         Ok(Course {
             client: self.client.clone(),
@@ -1351,15 +1347,16 @@ impl CourseAssignmentHandle {
         Ok(CourseAssignmentData { deadline, attempt })
     }
     pub async fn get(&self) -> anyhow::Result<CourseAssignment> {
-        let data = with_cache(
-            &format!(
-                "CourseAssignmentHandle::_get_{}_{}",
-                self.content.id, self.course.id
-            ),
-            self.client.cache_ttl(),
-            self._get(),
-        )
-        .await?;
+        let data = self
+            .client
+            .with_cache(
+                &format!(
+                    "CourseAssignmentHandle::_get_{}_{}",
+                    self.content.id, self.course.id
+                ),
+                self._get(),
+            )
+            .await?;
 
         Ok(CourseAssignment {
             client: self.client.clone(),
