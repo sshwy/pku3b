@@ -53,6 +53,31 @@ pub fn user_agent_data_path(username: &str) -> std::path::PathBuf {
     cache_dir().join(name)
 }
 
+/// 缓存目录里存放课程回放分片的目录，每个回放一个子目录，以回放 ID 为名
+pub const VIDEO_DOWNLOAD_DIR: &str = "video_download";
+
+/// `name` 是否是 pku3b 写进缓存目录的文件，[`VIDEO_DOWNLOAD_DIR`] 除外。
+///
+/// 缓存目录可以由用户指定，里面可能还有别的文件，清理缓存时不能动它们。
+/// 往缓存目录里写新名字的文件时，要在这里加上。
+pub fn is_cache_file(name: &str) -> bool {
+    // 写到一半的临时文件，见 `cache_tmp_path`
+    let name = name.split_once(".tmp-").map_or(name, |(name, _)| name);
+    name == "ua.json"
+        || (name.starts_with("ua-") && name.ends_with(".json"))
+        || name.strip_prefix("with_cache-").is_some_and(is_hash)
+        || name.strip_prefix("with_cache_bytes-").is_some_and(is_hash)
+}
+
+/// `name` 是否是缓存文件名和回放 ID 里用的哈希值，即 64 位整数的十六进制写法。它不补零，
+/// 但几乎不会短到 10 位以内，更短的（如 `2026`）多半是用户自己起的名字。
+pub fn is_hash(name: &str) -> bool {
+    (11..=16).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// 删除旧版本所有账号共用的会话文件 `ua.json`。新版本已不再读取它，但里面可能还有有效的 cookie。
 pub fn remove_legacy_session_file(cache_dir: &std::path::Path) {
     let path = cache_dir.join("ua.json");
@@ -239,6 +264,25 @@ mod tests {
         assert_ne!(file("a.b"), file("a_b"));
         assert_ne!(file("a%2Eb"), file("a.b"));
         assert_eq!(file("../x"), "ua-%2E%2E%2Fx.json");
+    }
+
+    #[test]
+    fn is_cache_file_matches_only_names_pku3b_writes() {
+        let bytes = cache_bytes_name("x");
+        let tmp = cache_tmp_path(std::path::Path::new(&bytes));
+        let ua = user_agent_data_path("a.B-1");
+        for name in [
+            "with_cache-9f86d081884c7d65",
+            &bytes,
+            tmp.to_str().unwrap(),
+            ua.file_name().unwrap().to_str().unwrap(),
+            "ua.json",
+        ] {
+            assert!(is_cache_file(name), "{name}");
+        }
+        for name in ["cfg.toml", "ua.txt", "with_cache.rs", "with_cache-notes.md"] {
+            assert!(!is_cache_file(name), "{name}");
+        }
     }
 
     #[compio::test]

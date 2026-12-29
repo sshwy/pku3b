@@ -229,6 +229,8 @@ PKU3B_CACHE_DIR=./cache/pku3b pku3b cache show
 
 命令行参数 `--cache-dir` 的优先级高于环境变量 `PKU3B_CACHE_DIR`。
 
+`pku3b cache clean` 只删除 pku3b 自己写入的缓存（包括登录状态），目录里的其它文件会保留。
+
 ## 助教功能 🧑‍🏫
 
 如果你是课程助教，`pku3b ta` 系列命令可以帮助你管理批改流程。
