@@ -209,6 +209,10 @@ mod tests {
     }
 
     async fn test_video(server: &SegmentServer, playlist: String) -> CourseVideo {
+        // 下载分片会写缓存，别写进用户真实的缓存目录
+        utils::set_cache_dir(
+            std::env::temp_dir().join(format!("pku3b-test-cache-{}", std::process::id())),
+        );
         let client = api::Client::builder().build().await.unwrap();
         CourseVideo::new_for_test(client, server.playlist_url().parse().unwrap(), &playlist)
     }
