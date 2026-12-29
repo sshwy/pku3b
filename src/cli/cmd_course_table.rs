@@ -101,24 +101,12 @@ pub async fn run(cmd: CommandCourseTable, ctx: &CommandCtx<'_>) -> anyhow::Resul
                     if !day_slots.is_empty() {
                         writeln!(outbuf, "[{}]", day_name)?;
 
-                        let mut i = 0;
-                        while i < day_slots.len() {
-                            let (start_slot, info) = &day_slots[i];
-                            let mut end_slot = *start_slot;
-
-                            let mut j = i + 1;
-                            while j < day_slots.len() && day_slots[j].1 == *info {
-                                end_slot = day_slots[j].0;
-                                j += 1;
-                            }
-
-                            if start_slot == &end_slot {
+                        for (start_slot, end_slot, info) in merge_slots(&day_slots) {
+                            if start_slot == end_slot {
                                 writeln!(outbuf, "  第{}节: {}", start_slot, info)?;
                             } else {
                                 writeln!(outbuf, "  第{}-{}节: {}", start_slot, end_slot, info)?;
                             }
-
-                            i = j;
                         }
 
                         writeln!(outbuf)?;
@@ -132,6 +120,18 @@ pub async fn run(cmd: CommandCourseTable, ctx: &CommandCtx<'_>) -> anyhow::Resul
     buf_try!(@try fs::stdout().write_all(outbuf).await);
 
     Ok(())
+}
+
+/// 把相邻且内容相同的节次合并成一段，返回 `(起始节, 结束节, 课程信息)`
+fn merge_slots(slots: &[(usize, String)]) -> Vec<(usize, usize, &str)> {
+    let mut merged: Vec<(usize, usize, &str)> = Vec::new();
+    for (slot, info) in slots {
+        match merged.last_mut() {
+            Some((_, end, last)) if last == info && *end + 1 == *slot => *end = *slot,
+            _ => merged.push((*slot, *slot, info)),
+        }
+    }
+    merged
 }
 
 fn format_course_info(info: &str) -> String {
@@ -176,4 +176,33 @@ fn format_course_info(info: &str) -> String {
     }
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merges_only_adjacent_slots() {
+        // 力学一天上两段：3-4 节和 7-8 节，中间 5-6 节没有课
+        let slots = [
+            (3, "力学"),
+            (4, "力学"),
+            (7, "力学"),
+            (8, "力学"),
+            (9, "英语"),
+            (10, "力学"),
+        ]
+        .map(|(slot, info)| (slot, info.to_owned()));
+
+        assert_eq!(
+            merge_slots(&slots),
+            [
+                (3, 4, "力学"),
+                (7, 8, "力学"),
+                (9, 9, "英语"),
+                (10, 10, "力学"),
+            ]
+        );
+    }
 }
