@@ -31,7 +31,7 @@ impl CommandCtx<'_> {
 
 use crate::api::{blackboard::*, syllabus::*};
 use crate::cli::pbar::AsyncSpinner;
-use crate::{api, build, config, utils, walkdir};
+use crate::{api, build, config, utils};
 use anyhow::Context as _;
 use clap::{
     CommandFactory, Parser, Subcommand,
@@ -42,7 +42,7 @@ use compio::{
     fs,
     io::{AsyncWrite, AsyncWriteExt},
 };
-use futures_util::{StreamExt, future::try_join_all};
+use futures_util::future::try_join_all;
 use indicatif::MultiProgress;
 use std::io::Write as _;
 use utils::style::*;
@@ -337,57 +337,87 @@ async fn command_init(ctx: &CommandCtx<'_>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 列出 `dir` 中名字符合 `is_ours` 的文件和目录，`dir` 不存在时返回空
+/// 列出 `dir` 中类型为 `kind`、符合 `is_ours` 的条目，`dir` 不是目录时返回空。
+/// 符号链接既不算文件也不算目录，会跳过。
 fn list_entries(
     dir: &std::path::Path,
-    is_ours: fn(&str) -> bool,
-) -> std::io::Result<Vec<std::fs::DirEntry>> {
-    if !dir.exists() {
-        return Ok(vec![]);
+    kind: fn(&std::fs::FileType) -> bool,
+    is_ours: fn(&std::path::Path) -> bool,
+) -> std::io::Result<Vec<std::path::PathBuf>> {
+    let mut paths = vec![];
+    if dir.is_dir() {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if kind(&entry.file_type()?) && is_ours(&path) {
+                paths.push(path);
+            }
+        }
     }
-    let mut entries = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
-    entries.retain(|e| e.file_name().to_str().is_some_and(is_ours));
-    Ok(entries)
+    Ok(paths)
 }
 
-/// 统计缓存占用的字节数，`dry_run` 为 false 时同时删除。只处理 pku3b 自己写入的文件。
-async fn clean_cache(cache_dir: &std::path::Path, dry_run: bool) -> anyhow::Result<u64> {
-    let video_dir = cache_dir.join(utils::VIDEO_DOWNLOAD_DIR);
+/// 统计缓存占用的字节数，`dry_run` 为 false 时同时删除。第二个返回值是没有标记、因此跳过的回放目录。
+///
+/// 缓存目录可以由用户指定，里面别的文件可能碰巧和缓存同名，所以只处理 pku3b 会写的那几种文件，
+/// 从不递归删除，回放目录还要有标记才算。`dedicated` 表示这是默认的缓存目录，整个都归 pku3b，
+/// 里面没有标记的回放目录是旧版本留下的，可以删。
+fn clean_cache(
+    cache_dir: &std::path::Path,
+    dedicated: bool,
+    dry_run: bool,
+) -> anyhow::Result<(u64, Vec<std::path::PathBuf>)> {
+    use std::fs::FileType;
+
     // 先列完再删，有的文件系统一边遍历一边删会漏
-    let mut entries = list_entries(cache_dir, utils::is_cache_file)?;
-    entries.extend(list_entries(&video_dir, utils::is_hash)?);
+    let mut files = list_entries(cache_dir, FileType::is_file, utils::is_cache_file)?;
+    let video_dir = cache_dir.join(utils::VIDEO_DOWNLOAD_DIR);
+    let mut dirs = vec![];
+    let mut skipped = vec![];
+    for dir in list_entries(&video_dir, FileType::is_dir, utils::is_video_dir)? {
+        let video_files = list_entries(&dir, FileType::is_file, utils::is_video_file)?;
+        if dedicated || utils::has_cache_tag(&dir) {
+            files.extend(video_files);
+            dirs.push(dir);
+        } else if !video_files.is_empty() {
+            skipped.push(dir);
+        }
+    }
+    dirs.push(video_dir);
+    // 标记最后删，中途被打断的话，剩下的文件下次还认得
+    files.sort_by_key(|f| f.ends_with(utils::CACHE_TAG_NAME));
 
     let mut total_bytes = 0;
-    for entry in entries {
-        let path = entry.path();
-        total_bytes += entry.metadata()?.len();
-        if path.is_dir() {
-            let mut s = walkdir::walkdir(std::fs::read_dir(&path)?, false);
-            while let Some(e) = s.next().await {
-                total_bytes += e?.metadata()?.len();
-            }
-            if !dry_run {
-                std::fs::remove_dir_all(&path)?;
-            }
-        } else if !dry_run {
-            std::fs::remove_file(&path)?;
+    for file in files {
+        total_bytes += file.metadata()?.len();
+        if !dry_run {
+            std::fs::remove_file(file)?;
         }
     }
     if !dry_run {
-        // 只能删掉空目录，里面还有用户的文件时会失败，留着就好
-        let _ = std::fs::remove_dir(&video_dir);
+        for dir in dirs {
+            // 只能删掉空目录，里面还有用户的文件时会失败，留着就好
+            let _ = std::fs::remove_dir(dir);
+        }
     }
-    Ok(total_bytes)
+    Ok((total_bytes, skipped))
 }
 
 async fn command_cache_clean(dry_run: bool) -> anyhow::Result<()> {
     let cache_dir = utils::cache_dir();
     log::info!("Cache dir: '{}'", cache_dir.display());
+    let dedicated = cache_dir == utils::projectdir().cache_dir();
     let sp = pbar::new_spinner();
     sp.set_message("scanning cache dir...");
-    let total_bytes = clean_cache(&cache_dir, dry_run).await?;
+    let (total_bytes, skipped) = clean_cache(&cache_dir, dedicated, dry_run)?;
     drop(sp);
 
+    for dir in skipped {
+        log::warn!(
+            "{} 没有 pku3b 的标记，已跳过；如果是旧版本下载回放时留下的，请手动删除",
+            dir.display()
+        );
+    }
     let sizenum = total_bytes as f64 / 1024.0f64.powi(3);
     if dry_run {
         println!("缓存大小: {B}{sizenum:.2}GB{B:#}");
@@ -514,8 +544,8 @@ mod tests {
         dir
     }
 
-    #[compio::test]
-    async fn clean_cache_keeps_files_pku3b_did_not_write() {
+    #[test]
+    fn clean_cache_keeps_files_pku3b_did_not_write() {
         let files = [
             "with_cache-9f86d081884c7d65",
             "ua-2300012345.json",
@@ -524,27 +554,94 @@ mod tests {
             "photos/1.jpg",
             "with_cache-notes.md",
             "video_download/旅行.mp4",
-            "video_download/2026/1.mp4",
+            "video_download/2026/1.ts",
+            "video_download/e3b0c44298fc1c1/旅行.mp4",
+            "video_download/e3b0c44298fc1c1/照片/1.ts",
         ];
         let dir = cache_test_dir("clean-cache", &files);
+        std::fs::write(dir.join("ua-2300012345.json"), "[]").unwrap();
+        utils::create_video_dir(&dir, "e3b0c44298fc1c1").unwrap();
 
-        let r = clean_cache(&dir, false).await;
+        let r = clean_cache(&dir, false, false);
 
         let left = files.map(|f| dir.join(f).exists());
         let _ = std::fs::remove_dir_all(&dir);
-        r.unwrap();
-        assert_eq!(left, [false, false, false, true, true, true, true, true]);
+        assert!(r.unwrap().1.is_empty());
+        assert_eq!(left[..3], [false; 3]);
+        assert_eq!(left[3..], [true; 7]);
     }
 
-    #[compio::test]
-    async fn clean_cache_leaves_nothing_of_pku3b_behind() {
+    #[test]
+    fn clean_cache_keeps_files_of_the_user_with_names_like_ours() {
+        let files = [
+            // pku3b 在这一层只写文件，不会建目录
+            "with_cache-9f86d081884c7d65/plan.md",
+            "ua-notes.json/draft.md",
+            // 名字像登录状态，内容不是
+            "ua-list.json",
+            // 时间戳也是十几位数字，和回放 ID 分不清
+            "video_download/20261230123456/旅行.mp4",
+            "video_download/20261230123456/照片/1.jpg",
+            "video_download/20261230123456/直播.ts",
+            // 别的程序的标记
+            "video_download/20261230123456/CACHEDIR.TAG",
+            "video_download/202612301234",
+        ];
+        let dir = cache_test_dir("clean-cache-same-name", &files);
+
+        let r = clean_cache(&dir, false, false);
+
+        let left = files.map(|f| dir.join(f).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(r.unwrap().1, [dir.join("video_download/20261230123456")]);
+        assert_eq!(left, [true; 8]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_cache_does_not_follow_links() {
+        let files = ["photos/1.ts", "cache/video_download/README"];
+        let dir = cache_test_dir("clean-cache-link", &files);
+        let cache_dir = dir.join("cache");
+        let link = cache_dir.join("video_download/e3b0c44298fc1c1");
+        std::os::unix::fs::symlink(dir.join("photos"), &link).unwrap();
+
+        let r = clean_cache(&cache_dir, true, false);
+
+        let left = (link.exists(), dir.join("photos/1.ts").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        r.unwrap();
+        assert_eq!(left, (true, true));
+    }
+
+    #[test]
+    fn clean_cache_removes_untagged_videos_only_from_the_default_dir() {
+        let files = ["video_download/e3b0c44298fc1c1/0.ts"];
+        let dir = cache_test_dir("clean-cache-untagged", &files);
+        let video = dir.join(files[0]);
+
+        let custom = clean_cache(&dir, false, false).map(|r| (r, video.exists()));
+        let default = clean_cache(&dir, true, false).map(|r| (r, video.exists()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let video_dir = video.parent().unwrap().to_owned();
+        assert_eq!(custom.unwrap(), ((0, vec![video_dir]), true));
+        assert_eq!(default.unwrap(), ((4, vec![]), false));
+    }
+
+    #[test]
+    fn clean_cache_leaves_nothing_of_pku3b_behind() {
         let files = [
             "with_cache-9f86d081884c7d65",
             "video_download/e3b0c44298fc1c1/0.ts",
+            "video_download/e3b0c44298fc1c1/1.1.tmp",
+            "video_download/e3b0c44298fc1c1/merged.ts",
+            "video_download/e3b0c44298fc1c1/playlist.m3u8",
         ];
         let dir = cache_test_dir("clean-cache-all", &files);
+        utils::create_video_dir(&dir, "e3b0c44298fc1c1").unwrap();
 
-        let r = clean_cache(&dir, false).await;
+        let r = clean_cache(&dir, false, false);
 
         let left = std::fs::read_dir(&dir).unwrap().count();
         let _ = std::fs::remove_dir_all(&dir);
@@ -552,16 +649,21 @@ mod tests {
         assert_eq!(left, 0);
     }
 
-    #[compio::test]
-    async fn cache_size_ignores_files_pku3b_did_not_write() {
-        let files = ["with_cache-9f86d081884c7d65", "thesis.pdf"];
+    #[test]
+    fn cache_size_ignores_files_pku3b_did_not_write() {
+        let files = [
+            "with_cache-9f86d081884c7d65",
+            "thesis.pdf",
+            // 不是目录，不该报错
+            "video_download",
+        ];
         let dir = cache_test_dir("cache-size", &files);
 
-        let size = clean_cache(&dir, true).await;
+        let r = clean_cache(&dir, false, true);
 
         let left = files.map(|f| dir.join(f).exists());
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(size.unwrap(), 4);
-        assert_eq!(left, [true, true]);
+        assert_eq!(r.unwrap().0, 4);
+        assert_eq!(left, [true; 3]);
     }
 }

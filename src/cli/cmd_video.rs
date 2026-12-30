@@ -1,6 +1,6 @@
 use anyhow::Context;
 #[cfg(feature = "video-download")]
-use futures_util::TryStreamExt as _;
+use futures_util::{StreamExt as _, TryStreamExt as _};
 
 use super::*;
 
@@ -596,10 +596,7 @@ pub async fn download(
     println!("下载课程回放：{} ({})", v.course_name(), v.meta().title());
 
     // prepare download dir
-    let dir = utils::cache_dir().join(utils::VIDEO_DOWNLOAD_DIR).join(&id);
-    fs::create_dir_all(&dir)
-        .await
-        .context("create dir failed")?;
+    let dir = utils::create_video_dir(&utils::cache_dir(), &id).context("create dir failed")?;
 
     let paths = download_segments(ctx, &v, &dir, jobs)
         .await
