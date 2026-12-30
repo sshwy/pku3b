@@ -56,22 +56,73 @@ pub fn user_agent_data_path(username: &str) -> std::path::PathBuf {
 /// 缓存目录里存放课程回放分片的目录，每个回放一个子目录，以回放 ID 为名
 pub const VIDEO_DOWNLOAD_DIR: &str = "video_download";
 
-/// `name` 是否是 pku3b 写进缓存目录的文件，[`VIDEO_DOWNLOAD_DIR`] 除外。
+/// 回放目录里的标记文件，清理缓存时靠它确认目录是 pku3b 建的
+pub const CACHE_TAG_NAME: &str = "CACHEDIR.TAG";
+
+/// 标记文件的内容，格式见 <https://bford.info/cachedir/>，支持它的备份软件会跳过这些目录。
+/// 不要改动，否则已有的标记就认不出来了。
+const CACHE_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
+    # This file is a cache directory tag created by pku3b.\n";
+
+/// 建立存放回放 `id` 的分片的目录，并在里面留下标记
+#[cfg(any(feature = "video-download", test))]
+pub fn create_video_dir(
+    cache_dir: &std::path::Path,
+    id: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    let dir = cache_dir.join(VIDEO_DOWNLOAD_DIR).join(id);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join(CACHE_TAG_NAME), CACHE_TAG)?;
+    Ok(dir)
+}
+
+/// `dir` 里是否有 [`create_video_dir`] 留下的标记
+pub fn has_cache_tag(dir: &std::path::Path) -> bool {
+    std::fs::read(dir.join(CACHE_TAG_NAME)).is_ok_and(|tag| tag == CACHE_TAG.as_bytes())
+}
+
+fn file_name(path: &std::path::Path) -> &str {
+    path.file_name().and_then(|n| n.to_str()).unwrap_or("")
+}
+
+/// `path` 的名字是否像回放目录。时间戳之类的名字也长这样，要确认得看 [`has_cache_tag`]。
+pub fn is_video_dir(path: &std::path::Path) -> bool {
+    is_hash(file_name(path))
+}
+
+/// `path` 是否是 pku3b 写进回放目录的文件：分片（包括合并后的）、写到一半的临时文件、播放列表和标记
+pub fn is_video_file(path: &std::path::Path) -> bool {
+    let name = file_name(path);
+    name.ends_with(".ts")
+        || name.ends_with(".tmp")
+        || name == "playlist.m3u8"
+        || name == CACHE_TAG_NAME
+}
+
+/// `path` 是否是 pku3b 写进缓存目录的文件，[`VIDEO_DOWNLOAD_DIR`] 除外。
 ///
 /// 缓存目录可以由用户指定，里面可能还有别的文件，清理缓存时不能动它们。
 /// 往缓存目录里写新名字的文件时，要在这里加上。
-pub fn is_cache_file(name: &str) -> bool {
+pub fn is_cache_file(path: &std::path::Path) -> bool {
+    let name = file_name(path);
     // 写到一半的临时文件，见 `cache_tmp_path`
     let name = name.split_once(".tmp-").map_or(name, |(name, _)| name);
-    name == "ua.json"
-        || (name.starts_with("ua-") && name.ends_with(".json"))
-        || name.strip_prefix("with_cache-").is_some_and(is_hash)
+    name.strip_prefix("with_cache-").is_some_and(is_hash)
         || name.strip_prefix("with_cache_bytes-").is_some_and(is_hash)
+        || is_session_file(path)
+}
+
+/// `path` 是否是 pku3b 保存的登录状态。别的程序也可能用这样的文件名，所以还要看内容。
+fn is_session_file(path: &std::path::Path) -> bool {
+    let name = file_name(path);
+    (name == "ua.json" || (name.starts_with("ua-") && name.ends_with(".json")))
+        && std::fs::read(path)
+            .is_ok_and(|data| cookie_store::serde::json::load_all(data.as_slice()).is_ok())
 }
 
 /// `name` 是否是缓存文件名和回放 ID 里用的哈希值，即 64 位整数的十六进制写法。它不补零，
 /// 但几乎不会短到 10 位以内，更短的（如 `2026`）多半是用户自己起的名字。
-pub fn is_hash(name: &str) -> bool {
+fn is_hash(name: &str) -> bool {
     (11..=16).contains(&name.len())
         && name
             .bytes()
@@ -81,6 +132,9 @@ pub fn is_hash(name: &str) -> bool {
 /// 删除旧版本所有账号共用的会话文件 `ua.json`。新版本已不再读取它，但里面可能还有有效的 cookie。
 pub fn remove_legacy_session_file(cache_dir: &std::path::Path) {
     let path = cache_dir.join("ua.json");
+    if !is_session_file(&path) {
+        return;
+    }
     match std::fs::remove_file(&path) {
         Ok(()) => log::info!("removed legacy session file {}", path.display()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -270,19 +324,36 @@ mod tests {
     fn is_cache_file_matches_only_names_pku3b_writes() {
         let bytes = cache_bytes_name("x");
         let tmp = cache_tmp_path(std::path::Path::new(&bytes));
-        let ua = user_agent_data_path("a.B-1");
-        for name in [
-            "with_cache-9f86d081884c7d65",
-            &bytes,
-            tmp.to_str().unwrap(),
-            ua.file_name().unwrap().to_str().unwrap(),
-            "ua.json",
-        ] {
-            assert!(is_cache_file(name), "{name}");
+        for name in ["with_cache-9f86d081884c7d65", &bytes, tmp.to_str().unwrap()] {
+            assert!(is_cache_file(name.as_ref()), "{name}");
         }
         for name in ["cfg.toml", "ua.txt", "with_cache.rs", "with_cache-notes.md"] {
-            assert!(!is_cache_file(name), "{name}");
+            assert!(!is_cache_file(name.as_ref()), "{name}");
         }
+    }
+
+    #[test]
+    fn is_cache_file_tells_sessions_from_other_json_files() {
+        let mut store = cookie_store::CookieStore::default();
+        let url = "https://course.pku.edu.cn/".parse().unwrap();
+        store.parse("id=1; Path=/; HttpOnly", &url).unwrap();
+        let mut session = Vec::new();
+        cookie_store::serde::json::save_incl_expired_and_nonpersistent(&store, &mut session)
+            .unwrap();
+
+        let dir = std::env::temp_dir().join(format!("pku3b-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ua = user_agent_data_path("a.B-1");
+        let check = |name: &std::ffi::OsStr, data: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, data).unwrap();
+            is_cache_file(&path)
+        };
+        let got = [ua.file_name().unwrap(), "ua.json".as_ref()]
+            .map(|name| (check(name, &session), check(name, br#"["Mozilla/5.0"]"#)));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got, [(true, false); 2]);
     }
 
     #[compio::test]
@@ -308,7 +379,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pku3b-legacy-ua-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("ua.json"), "{}").unwrap();
+        std::fs::write(dir.join("ua.json"), "[]").unwrap();
         std::fs::write(dir.join("ua-2300012345.json"), "{}").unwrap();
 
         remove_legacy_session_file(&dir);
@@ -321,6 +392,20 @@ mod tests {
         );
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(left, (false, true));
+    }
+
+    #[test]
+    fn remove_legacy_session_file_keeps_other_ua_json() {
+        let dir = std::env::temp_dir().join(format!("pku3b-other-ua-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ua.json"), r#"["Mozilla/5.0"]"#).unwrap();
+
+        remove_legacy_session_file(&dir);
+
+        let left = dir.join("ua.json").exists();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(left);
     }
 }
 

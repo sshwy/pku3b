@@ -12,7 +12,6 @@ mod qs;
 #[cfg(feature = "ttshitu")]
 mod ttshitu;
 mod utils;
-mod walkdir;
 
 use shadow_rs::shadow;
 shadow!(build);

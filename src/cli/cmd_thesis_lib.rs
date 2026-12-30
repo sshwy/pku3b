@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::*;
-use futures_util::stream;
+use futures_util::{StreamExt as _, stream};
 use itertools::Itertools;
 
 #[derive(clap::Args)]
