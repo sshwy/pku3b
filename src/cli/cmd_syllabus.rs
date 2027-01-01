@@ -544,8 +544,8 @@ async fn autoelective_loop<R: Future<Output = anyhow::Result<Syllabus>>>(
                 }
             }
             Err(e) => {
-                log::error!("登录选课网失败: {e}");
-                let body = format!("登录选课网失败，正在重试: {e}");
+                log::error!("登录选课网失败: {e:#}");
+                let body = format!("登录选课网失败，正在重试: {e:#}");
                 (e, "PKU3B 选课登录失败", body)
             }
         };
