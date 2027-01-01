@@ -36,16 +36,22 @@ pub struct AuthenData {
     pub success: bool,
 }
 
-/// 解析 [`IAAA_IS_MOBILE_AUTHEN`] 的响应。IAAA 出错时（如 E21 限频）响应中只有
-/// `errors`，此时返回 [`OAuthLoginError`]，而不是报缺少字段。
-fn parse_authen_data(rbody: &str) -> anyhow::Result<AuthenData> {
+/// IAAA 出错时（如 E21 限频）响应中只有 `errors`，此时返回 [`OAuthLoginError`]，
+/// 而不是报缺少字段。
+fn check_iaaa_error(rbody: &str) -> Result<(), OAuthLoginError> {
     #[derive(serde::Deserialize)]
     struct ErrorResponse {
         errors: OAuthLoginError,
     }
-    if let Ok(res) = serde_json::from_str::<ErrorResponse>(rbody) {
-        return Err(res.errors.into());
+    match serde_json::from_str::<ErrorResponse>(rbody) {
+        Ok(res) => Err(res.errors),
+        Err(_) => Ok(()),
     }
+}
+
+/// 解析 [`IAAA_IS_MOBILE_AUTHEN`] 的响应
+fn parse_authen_data(rbody: &str) -> anyhow::Result<AuthenData> {
+    check_iaaa_error(rbody)?;
     serde_json::from_str(rbody).context("fail to parse response")
 }
 
@@ -65,6 +71,7 @@ fn parse_public_key(rbody: &str) -> anyhow::Result<PublicKey> {
         version: String,
     }
 
+    check_iaaa_error(rbody)?;
     let data: Data = serde_json::from_str(rbody)?;
     anyhow::ensure!(data.success, "get pubkey failed");
     Ok(PublicKey {
@@ -210,6 +217,13 @@ mod tests {
         let key = parse_public_key(body).unwrap();
         assert_eq!(key.key, "-----BEGIN PUBLIC KEY-----");
         assert_eq!(key.version, "202612");
+    }
+
+    #[test]
+    fn parse_public_key_reports_iaaa_error() {
+        let body = r#"{"success":false,"errors":{"code":"E21","msg":"Too many attempts. Please sign in after a half hour."}}"#;
+        let err = parse_public_key(body).err().unwrap();
+        assert_eq!(err.downcast::<OAuthLoginError>().unwrap().code, "E21");
     }
 
     #[test]
