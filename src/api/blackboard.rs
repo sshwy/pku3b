@@ -206,22 +206,15 @@ impl Blackboard {
     }
 
     pub async fn user_courses(&self, user_id: &str) -> anyhow::Result<Vec<CourseEnrollment>> {
-        #[derive(Debug, Deserialize)]
-        struct Result {
-            results: Vec<CourseEnrollment>,
-        }
-        let val: serde_json::Value = self
-            .client
+        self.client
             .0
             .http_client
-            .api_get(&format!(
+            .api_get_all(&format!(
                 "https://course.pku.edu.cn/learn/api/public/v1/users/{}/courses?expand=course",
                 user_id
             ))
             .await
-            .context("fetch user courses")?;
-        let val: Result = serde_json::from_value(val)?;
-        Ok(val.results)
+            .context("fetch user courses")
     }
 
     pub async fn course_detail(&self, course_id: &str) -> anyhow::Result<CourseDetailHandle> {
@@ -251,21 +244,15 @@ impl Blackboard {
     }
 
     pub async fn get_course_groups(&self, course_id: &str) -> anyhow::Result<Vec<CourseGroup>> {
-        #[derive(Debug, Deserialize)]
-        struct Wrapper {
-            results: Vec<CourseGroup>,
-        }
-        let val: Wrapper = self
-            .client
+        self.client
             .0
             .http_client
-            .api_get(&format!(
+            .api_get_all(&format!(
                 "https://course.pku.edu.cn/learn/api/public/v1/courses/{}/groups",
                 course_id
             ))
             .await
-            .context("fetch course groups")?;
-        Ok(val.results)
+            .context("fetch course groups")
     }
 
     pub async fn get_group_users(
@@ -278,22 +265,17 @@ impl Blackboard {
             #[serde(rename = "userId")]
             user_id: String,
         }
-        let val: serde_json::Value = self
+        // v2 API may return {results:[{userId:...}]} or just [{userId:...}]
+        let users: Vec<UserRef> = self
             .client
             .0
             .http_client
-            .api_get(&format!(
+            .api_get_all(&format!(
                 "https://course.pku.edu.cn/learn/api/public/v2/courses/{}/groups/{}/users",
                 course_id, group_id
             ))
             .await
             .context("fetch group users")?;
-        // v2 API may return {results:[{userId:...}]} or just [{userId:...}]
-        let users: Vec<UserRef> = if let Some(results) = val.get("results") {
-            serde_json::from_value(results.clone())?
-        } else {
-            serde_json::from_value(val)?
-        };
         Ok(users.into_iter().map(|u| u.user_id).collect())
     }
 
@@ -301,22 +283,15 @@ impl Blackboard {
         &self,
         course_id: &str,
     ) -> anyhow::Result<Vec<CourseMembership>> {
-        let val: serde_json::Value = self
-            .client
+        self.client
             .0
             .http_client
-            .api_get(&format!(
+            .api_get_all(&format!(
                 "https://course.pku.edu.cn/learn/api/public/v1/courses/{}/users",
                 course_id
             ))
             .await
-            .context("fetch course memberships")?;
-        #[derive(Deserialize)]
-        struct Wrapper {
-            results: Vec<CourseMembership>,
-        }
-        let w: Wrapper = serde_json::from_value(val)?;
-        Ok(w.results)
+            .context("fetch course memberships")
     }
 
     /// `user_id` 为内部 ID（如 `_170599_1`）或 `userName:<学号>`
@@ -573,60 +548,39 @@ impl CourseDetailHandle {
     }
 
     pub async fn gradebook_columns(&self) -> anyhow::Result<Vec<GradebookColumn>> {
-        #[derive(Debug, Deserialize)]
-        struct GradebookColumns {
-            results: Vec<GradebookColumn>,
-        }
-
-        let val: GradebookColumns = self
-            .client
+        self.client
             .0
             .http_client
-            .api_get(&format!(
+            .api_get_all(&format!(
                 "https://course.pku.edu.cn/learn/api/public/v2/courses/{}/gradebook/columns",
                 self.id
             ))
             .await
-            .context("fetch gradebook columns")?;
-        Ok(val.results)
+            .context("fetch gradebook columns")
     }
 
     pub async fn gradedata(&self, column_id: &str) -> anyhow::Result<Vec<GradeUser>> {
-        #[derive(Debug, Deserialize)]
-        struct GradeUsers {
-            results: Vec<GradeUser>,
-        }
-
-        let val: GradeUsers = self
-            .client
+        self.client
             .0
             .http_client
-            .api_get(&format!(
+            .api_get_all(&format!(
                 "https://course.pku.edu.cn/learn/api/public/v2/courses/{}/gradebook/columns/{}/users",
                 self.id, column_id
             ))
             .await
-            .context("fetch gradebook columns")?;
-        Ok(val.results)
+            .context("fetch gradebook columns")
     }
 
     pub async fn get_attempts(&self, column_id: &str) -> anyhow::Result<Vec<AttemptRecord>> {
-        #[derive(Debug, Deserialize)]
-        struct AttemptsResult {
-            results: Vec<AttemptRecord>,
-        }
-
-        let val: AttemptsResult = self
-            .client
+        self.client
             .0
             .http_client
-            .api_get(&format!(
+            .api_get_all(&format!(
                 "https://course.pku.edu.cn/learn/api/public/v2/courses/{}/gradebook/columns/{}/attempts",
                 self.id, column_id
             ))
             .await
-            .context("fetch attempts")?;
-        Ok(val.results)
+            .context("fetch attempts")
     }
 
     pub async fn all_grades(&self) -> anyhow::Result<Vec<GradeRecord>> {
