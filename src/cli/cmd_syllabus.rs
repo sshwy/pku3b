@@ -354,6 +354,27 @@ async fn find_course<F: Future<Output = anyhow::Result<Vec<SyllabusSupplementCou
     Ok(None)
 }
 
+/// 查询一门课，返回它在补退选列表中的信息和名额是否已满，列表中没有时返回 `None`
+#[cfg(feature = "autoelect")]
+async fn query_course<F: Future<Output = anyhow::Result<Vec<SyllabusSupplementCourseData>>>>(
+    w: &mut WatchedCourse,
+    total: usize,
+    fetch: impl Fn(usize) -> F,
+) -> anyhow::Result<Option<(SyllabusSupplementCourseData, bool)>> {
+    let scan_all = w.misses.is_multiple_of(SCAN_ALL_EVERY);
+    // 查到一半出错也算没找到，否则每轮都会重新查所有页
+    w.misses += 1;
+    let Some(data) = find_course(&w.course, total, scan_all, fetch).await? else {
+        return Ok(None);
+    };
+    w.misses = 0;
+    w.course.page_id = data.page_id;
+    let full = data
+        .is_full()
+        .with_context(|| format!("认不出名额「{}」", data.status))?;
+    Ok(Some((data, full)))
+}
+
 /// 第 `streak` 次连续出现暂时性错误后的等待时间：从 `interval` 起每次加倍，
 /// 最长 [`MAX_RETRY_DELAY`]（`interval` 本身更长时按 `interval`）
 #[cfg(feature = "autoelect")]
@@ -399,8 +420,10 @@ async fn autoelective_loop<R: Future<Output = anyhow::Result<Syllabus>>>(
                 let count = items.len();
                 let mut found_any = false;
                 let mut missing = Vec::new();
+                let mut query_err = None;
 
-                for (cidx, WatchedCourse { course: c, misses }) in items.iter_mut().enumerate() {
+                for (cidx, w) in items.iter_mut().enumerate() {
+                    let c = w.course.clone();
                     if elected.iter().any(|e| {
                         e.name == c.name && e.teacher == c.teacher && e.class_id == c.class_id
                     }) {
@@ -432,32 +455,45 @@ async fn autoelective_loop<R: Future<Output = anyhow::Result<Syllabus>>>(
                         c.teacher,
                         c.class_id
                     );
-                    let scan_all = *misses % SCAN_ALL_EVERY == 0;
-                    let Some(data) =
-                        find_course(c, total, scan_all, |page| sy.get_supplements(page)).await?
-                    else {
-                        // 只跳过这一门，继续查其它课程
-                        *misses += 1;
-                        log::warn!(
-                            "课程 {} {} {}班 在补退选列表中未找到，跳过",
-                            c.name,
-                            c.teacher,
-                            c.class_id
-                        );
-                        missing.push(format!("{} - {} - {}", c.name, c.teacher, c.class_id));
-                        continue;
+                    // 找不到或查询出错时只跳过这一门，继续查其它课程
+                    let (data, full) = match query_course(w, total, |p| sy.get_supplements(p)).await
+                    {
+                        Ok(Some(found)) => found,
+                        Ok(None) => {
+                            log::warn!(
+                                "课程 {} {} {}班 在补退选列表中未找到，跳过",
+                                c.name,
+                                c.teacher,
+                                c.class_id
+                            );
+                            missing.push(format!("{} - {} - {}", c.name, c.teacher, c.class_id));
+                            continue;
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                "课程 {} {} {}班 查询失败，跳过: {e:#}",
+                                c.name,
+                                c.teacher,
+                                c.class_id
+                            );
+                            query_err.get_or_insert(e);
+                            continue;
+                        }
                     };
                     found_any = true;
-                    *misses = 0;
-                    c.page_id = data.page_id;
 
-                    if !data.is_full()? {
+                    if !full {
                         println!("{GR}有名额，正在尝试选课...{GR:#}");
                         sy.elect(&data, ttshitu.username.clone(), ttshitu.password.clone())
                             .await?;
                     }
                 }
+                if let Some(e) = query_err.filter(|_| !found_any) {
+                    return Err(e);
+                }
                 if !found_any && !missing.is_empty() {
+                    // 连续几轮都这样就会退出，所以接下来每轮都查遍所有页
+                    items.iter_mut().for_each(|w| w.misses = 0);
                     return Err(CourseNotFound(missing.join("、")).into());
                 }
                 anyhow::Ok(())
@@ -554,6 +590,25 @@ mod tests {
         .context("login to syllabus")
     }
 
+    fn listed(name: &str, page_id: usize, status: &str) -> SyllabusSupplementCourseData {
+        SyllabusSupplementCourseData {
+            base: SyllabusBaseCourseData {
+                name: name.into(),
+                category: String::new(),
+                score: String::new(),
+                hours_per_week: String::new(),
+                teacher: String::new(),
+                class_id: "1".into(),
+                department: String::new(),
+                classroom: String::new(),
+                custom_n_or_np: String::new(),
+                status: status.into(),
+            },
+            supplement_url: String::new(),
+            page_id,
+        }
+    }
+
     /// 在 `pages`（每页若干课程名）中查找课程 `name`，返回所在页与依次请求过的页
     async fn find_in(
         pages: &[&[&str]],
@@ -570,25 +625,7 @@ mod tests {
         let fetched = std::cell::RefCell::new(Vec::new());
         let found = find_course(&course, pages.len(), scan_all, |page| {
             fetched.borrow_mut().push(page);
-            let data = pages[page]
-                .iter()
-                .map(|name| SyllabusSupplementCourseData {
-                    base: SyllabusBaseCourseData {
-                        name: name.to_string(),
-                        category: String::new(),
-                        score: String::new(),
-                        hours_per_week: String::new(),
-                        teacher: String::new(),
-                        class_id: "1".into(),
-                        department: String::new(),
-                        classroom: String::new(),
-                        custom_n_or_np: String::new(),
-                        status: String::new(),
-                    },
-                    supplement_url: String::new(),
-                    page_id: page,
-                })
-                .collect();
+            let data = pages[page].iter().map(|n| listed(n, page, "")).collect();
             async move { Ok(data) }
         })
         .await
@@ -612,6 +649,37 @@ mod tests {
         let pages: &[&[&str]] = &[&["A", "B"], &["C"]];
         assert_eq!(find_in(pages, "B", 1, false).await, (None, vec![1]));
         assert_eq!(find_in(pages, "X", 1, true).await, (None, vec![1, 0]));
+    }
+
+    #[compio::test]
+    async fn query_course_reports_what_it_cannot_read() {
+        let mut w = WatchedCourse {
+            course: config::SupplementCourseConfig {
+                page_id: 0,
+                name: "A".into(),
+                teacher: String::new(),
+                class_id: "1".into(),
+            },
+            misses: 0,
+        };
+        // 名额那一栏认不出来
+        let unreadable = |_| async { Ok(vec![listed("A", 0, "暂停")]) };
+        assert!(query_course(&mut w, 1, unreadable).await.is_err());
+
+        // 不在原来那页，查其它页时有一页打不开
+        let broken = |page| async move {
+            anyhow::ensure!(page == 0, "status not success");
+            Ok(Vec::new())
+        };
+        assert!(query_course(&mut w, 2, broken).await.is_err());
+        // 下一轮不再查所有页，只报告没找到
+        assert!(query_course(&mut w, 2, broken).await.unwrap().is_none());
+
+        let moved = |page| async move { Ok(vec![listed(["B", "A"][page], page, "30/29")]) };
+        w.misses = 0;
+        let (data, full) = query_course(&mut w, 2, moved).await.unwrap().unwrap();
+        assert_eq!((data.page_id, full), (1, false));
+        assert_eq!((w.course.page_id, w.misses), (1, 0));
     }
 
     #[test]
