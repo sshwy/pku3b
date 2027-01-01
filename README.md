@@ -252,7 +252,7 @@ pku3b ta hw ls -c _98207_1 # 跳过课程选择
 
 ### 下载作业提交
 
-默认仅下载未评分、最新一次提交，保存到 `~/Downloads/<作业名>/<学号_姓名>/`，文件名不变。已有的文件不会被覆盖：内容相同就跳过，不同就另存为 `名字 (1).pdf`。
+默认仅下载未评分的最新一次尝试，保存到 `~/Downloads/<作业名>/<学号_姓名>/`，文件名不变。已有的文件不会被覆盖：内容相同就跳过，不同就另存为 `名字 (1).pdf`。
 
 ```bash
 pku3b ta hw down                 # 交互选择作业下载
@@ -260,7 +260,7 @@ pku3b ta hw down -g 1            # 只下载某组提交
 pku3b ta hw down -g 1 -i 3       # 指定作业（编号见 ta hw ls）
 pku3b ta hw down -s 2100012345   # 只下载某学生（学号或内部 ID，不需 -g）
 pku3b ta hw down -g 1 -a         # 含已评分
-pku3b ta hw down -g 1 -A         # 所有历史提交，按 第N次 分文件夹
+pku3b ta hw down -g 1 -A         # 所有尝试，按 第N次 分文件夹
 pku3b ta hw down -g 1 -d ./hw    # 换个位置，保存到 ./hw/<作业名>/
 pku3b ta hw down -g 1 --no-rename # 不按学生分文件夹
 pku3b ta hw down -g 1 --all-hw   # 一键下载所有作业（有确认弹窗）
@@ -278,7 +278,7 @@ pku3b ta hw grade -c _98207_1 -s _170599_1 -i 3          # 交互输分数
 pku3b ta hw grade -c _98207_1 -s 2100012345 -S 10 -i 3 -y # 改分或超满分时不确认
 ```
 
-**批量**（`-S` 不跟 `-s`，给组内全部未评分打统一分，有确认弹窗）：
+**批量**（`-S` 不跟 `-s`，给组内全部未评分的尝试登同一个分数，有确认弹窗）：
 
 ```bash
 pku3b ta hw grade -g 1 -c _98207_1 -S 10 -i 3

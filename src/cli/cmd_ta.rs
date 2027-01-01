@@ -54,7 +54,7 @@ enum TaHwCommands {
         otp_code: String,
         #[arg(short, long)]
         group: Option<usize>,
-        /// 只给指定学生登分（学号或内部 ID，如 2100012345、_170599_1），跳过交互
+        /// 只给指定学生登分（学号或内部 ID，如 2100012345、_170599_1），不带 -S 时询问分数
         #[arg(short = 's', long, value_name = "STUDENT")]
         student: Option<String>,
         /// 分数（不带 -s 时给全组未评分批量登分）
@@ -81,7 +81,7 @@ enum TaHwCommands {
         /// 批改组编号（-s 覆盖此选项）
         #[arg(short, long)]
         group: Option<usize>,
-        /// 只下载指定学生的提交（覆盖 -g），可填学号或内部 ID（如 _170599_1）
+        /// 只下载指定学生的提交文件（覆盖 -g），可填学号或内部 ID（如 _170599_1）
         #[arg(short = 's', long, value_name = "STUDENT")]
         student: Option<String>,
         /// 下载全部（含已评分），默认仅未评分
@@ -96,7 +96,7 @@ enum TaHwCommands {
         /// 不按学生分文件夹，所有文件直接放在作业文件夹里
         #[arg(long, default_value = "false")]
         no_rename: bool,
-        /// 下载/评分全部历史提交（默认只取最新一次）
+        /// 下载全部尝试（默认只取最新一次）
         #[arg(short = 'A', long, default_value = "false")]
         all_attempts: bool,
         /// 课程 ID（如 _98207_1），不填则交互选择
@@ -1224,7 +1224,7 @@ fn pending_by_student<'a>(
     students
 }
 
-/// 需要确认时调用；`yes` 为 true 时直接通过，没有交互终端时报错提示加 -y
+/// 需要确认时调用；`yes` 为 true 时直接通过，没有交互终端时报错说明要确认什么、提示加 -y
 fn confirm(prompt: &str, yes: bool) -> anyhow::Result<bool> {
     if yes {
         return Ok(true);
@@ -1232,7 +1232,7 @@ fn confirm(prompt: &str, yes: bool) -> anyhow::Result<bool> {
     use std::io::IsTerminal as _;
     anyhow::ensure!(
         std::io::stdin().is_terminal(),
-        "需要确认，但当前不是交互终端，请加上 -y/--yes"
+        "{prompt}（当前不是交互终端，确认请加上 -y/--yes）"
     );
     Ok(inquire::Confirm::new(prompt).with_default(false).prompt()?)
 }
