@@ -602,9 +602,10 @@ async fn ta_hw_down(
 
             for file_id in &file_ids {
                 match download_attempt_file(&b, file_id, &attempt.id, &course_id, &dest_dir).await {
-                    Ok(Some(path)) => {
+                    // 保存的路径里有学生的学号和姓名，不写进日志
+                    Ok(Some(_)) => {
                         downloaded += 1;
-                        log::info!("downloaded: {}", path.display());
+                        log::info!("downloaded {file_id} of {}", attempt.user_id);
                     }
                     Ok(None) => skipped += 1,
                     Err(e) => {
@@ -1072,7 +1073,7 @@ async fn fetch_student_dir_name(b: &Blackboard, user_id: &str) -> String {
     let name = user.as_ref().and_then(|u| u.name());
     let dir = student_dir_name(user_id, student_no, name);
     if student_no.is_none() || name.is_none() {
-        log::warn!("取不到 {user_id} 的学号或姓名，文件夹命名为 {dir}");
+        log::warn!("取不到 {user_id} 的学号或姓名，文件夹名里改用内部 ID");
     }
     dir
 }
