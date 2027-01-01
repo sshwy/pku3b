@@ -673,9 +673,6 @@ async fn ta_grade(
             .iter()
             .filter(|a| a.student_user_id == sid)
             .collect();
-        if attempts.is_empty() {
-            anyhow::bail!("{s} 在这个作业里没有提交");
-        }
         // 全部已评分时才需要提交时间来判断哪次是最新的
         let records = if attempts.iter().any(|a| is_ungraded(a)) {
             Vec::new()
@@ -686,7 +683,8 @@ async fn ta_grade(
                 .await
                 .context("fetch attempts")?
         };
-        let targets = plan_grade(&attempts, &records).context("no attempts found")?;
+        let targets =
+            plan_grade(&attempts, &records).with_context(|| format!("{s} 在这个作业里没有提交"))?;
         let (target_ids, regrade, old_score) = match targets {
             GradeTargets::Ungraded(list) => (list, false, None),
             GradeTargets::Regrade(a) => (vec![a], true, current_score(a)),
@@ -1151,6 +1149,11 @@ fn is_ungraded(attempt: &ReconcileAttempt) -> bool {
     attempt.status == "NEEDS_GRADING"
 }
 
+/// 学生存了但还没提交的草稿
+fn is_draft(attempt: &ReconcileAttempt) -> bool {
+    attempt.status == "IN_PROGRESS"
+}
+
 fn current_score(attempt: &ReconcileAttempt) -> Option<f64> {
     attempt
         ._reconciled_score
@@ -1175,7 +1178,8 @@ fn plan_grade<'a>(
     if !ungraded.is_empty() {
         return Some(GradeTargets::Ungraded(ungraded));
     }
-    latest_attempt(attempts, records).map(GradeTargets::Regrade)
+    let graded: Vec<_> = attempts.iter().copied().filter(|a| !is_draft(a)).collect();
+    latest_attempt(&graded, records).map(GradeTargets::Regrade)
 }
 
 fn latest_attempt<'a>(
@@ -1360,6 +1364,21 @@ mod tests {
             other => panic!("expected regrade of latest attempt, got {other:?}"),
         }
         assert!(plan_grade(&[], &[]).is_none());
+    }
+
+    #[test]
+    fn grade_plan_skips_drafts_when_regrading() {
+        let graded = attempt("_100_1", "u1", "COMPLETED");
+        let draft = attempt("_200_1", "u1", "IN_PROGRESS");
+        let records = [
+            record("_100_1", Some("2026-12-01T00:00:00Z")),
+            record("_200_1", Some("2026-12-03T00:00:00Z")),
+        ];
+        match plan_grade(&[&graded, &draft], &records) {
+            Some(GradeTargets::Regrade(a)) => assert_eq!(a.attempt_id, "_100_1"),
+            other => panic!("expected regrade, got {other:?}"),
+        }
+        assert!(plan_grade(&[&draft], &records).is_none());
     }
 
     #[test]
