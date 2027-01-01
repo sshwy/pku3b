@@ -316,6 +316,36 @@ impl LowLevelClient {
         Ok(data)
     }
 
+    /// 读取 REST API 的整个列表。一次最多返回 200 条，其余的要按 `paging.nextPage` 接着取
+    pub async fn api_get_all<T: serde::de::DeserializeOwned>(
+        &self,
+        url: &str,
+    ) -> anyhow::Result<Vec<T>> {
+        let mut items = Vec::new();
+        let mut next = Some(url.to_owned());
+        while let Some(page_url) = next {
+            let mut page: serde_json::Value = self.api_get(&page_url).await?;
+            if page.is_array() {
+                // 有的接口不分页，直接返回数组
+                return Ok(serde_json::from_value(page)?);
+            }
+            next = page
+                .pointer("/paging/nextPage")
+                .and_then(|url| url.as_str())
+                .map(convert_uri)
+                .transpose()?;
+            let results: Vec<T> = serde_json::from_value(page["results"].take())?;
+            // 教学网有时明明还有下一页却不给 `nextPage`，所以满页（整百条）时自己接着取
+            let full = !results.is_empty() && results.len().is_multiple_of(100);
+            items.extend(results);
+            if next.is_none() && full {
+                let sep = if url.contains('?') { '&' } else { '?' };
+                next = Some(format!("{url}{sep}offset={}", items.len()));
+            }
+        }
+        Ok(items)
+    }
+
     /// 获取 inlineView 返回的 JSON 文本（包含 downloadUrl）
     pub async fn bb_inline_view(
         &self,

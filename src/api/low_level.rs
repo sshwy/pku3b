@@ -205,6 +205,59 @@ mod tests {
         );
     }
 
+    #[compio::test]
+    async fn api_get_all_reads_every_page() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let page = |range: std::ops::Range<u32>| format!("{:?}", range.collect::<Vec<_>>());
+            let next = format!("http://{addr}/list?offset=100");
+            for (path, body) in [
+                (
+                    "/list",
+                    format!(
+                        r#"{{"results":{},"paging":{{"nextPage":"{next}"}}}}"#,
+                        page(0..100)
+                    ),
+                ),
+                // 这一页是满的，却没有给出下一页的地址
+                (
+                    "/list?offset=100",
+                    format!(r#"{{"results":{}}}"#, page(100..200)),
+                ),
+                (
+                    "/list?offset=200",
+                    format!(r#"{{"results":{}}}"#, page(200..203)),
+                ),
+                // 不分页的接口直接返回数组
+                ("/plain", page(0..100)),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut lines = BufReader::new(&stream).lines().map(|l| l.unwrap());
+                assert_eq!(lines.next().unwrap(), format!("GET {path} HTTP/1.1"));
+                lines.find(|l| l.is_empty()).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+
+        let client = LowLevelClient::create().unwrap();
+        let get = |path: &str| {
+            let url = format!("http://{addr}{path}");
+            let client = &client;
+            async move { client.api_get_all::<u32>(&url).await.unwrap() }
+        };
+        assert_eq!(get("/list").await, (0..203).collect::<Vec<_>>());
+        assert_eq!(get("/plain").await, (0..100).collect::<Vec<_>>());
+        server.join().unwrap();
+    }
+
     #[test]
     fn test_convert_uri() {
         let uri = "/path/to/resource";
