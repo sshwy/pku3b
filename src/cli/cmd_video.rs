@@ -758,7 +758,7 @@ async fn merge_segments(
     pb.tick();
     for p in paths {
         let data = fs::read(p).await.context("read segments failed")?;
-        buf_try!(@try f.write(data).await);
+        buf_try!(@try f.write_all(data).await);
         pb.inc(1);
     }
     pb.finish_and_clear();
