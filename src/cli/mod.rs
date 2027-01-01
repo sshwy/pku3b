@@ -37,11 +37,7 @@ use clap::{
     CommandFactory, Parser, Subcommand,
     builder::styling::{AnsiColor, Style},
 };
-use compio::{
-    buf::buf_try,
-    fs,
-    io::{AsyncWrite, AsyncWriteExt},
-};
+use compio::{buf::buf_try, fs, io::AsyncWriteExt};
 use futures_util::future::try_join_all;
 use indicatif::MultiProgress;
 use std::io::Write as _;
