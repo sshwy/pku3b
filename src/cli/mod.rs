@@ -368,6 +368,8 @@ fn clean_cache(
     // 先列完再删，有的文件系统一边遍历一边删会漏
     let mut files = list_entries(cache_dir, FileType::is_file, utils::is_cache_file)?;
     let video_dir = cache_dir.join(utils::VIDEO_DOWNLOAD_DIR);
+    // 是链接的话，里面就不一定都归 pku3b 了
+    let dedicated = dedicated && !cache_dir.is_symlink() && !video_dir.is_symlink();
     let mut dirs = vec![];
     let mut skipped = vec![];
     for dir in list_entries(&video_dir, FileType::is_dir, utils::is_video_dir)? {
@@ -608,6 +610,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         r.unwrap();
         assert_eq!(left, (true, true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_cache_removes_only_tagged_videos_behind_links() {
+        use std::os::unix::fs::symlink;
+
+        // 用户把回放目录、整个缓存目录挪到了别处，那里还有自己的文件
+        let files = [
+            "disk/20261230123456/直播.ts",
+            "real/video_download/20261230123456/直播.ts",
+            "cache/README",
+            "disk/e3b0c44298fc1c1/0.ts",
+        ];
+        let dir = cache_test_dir("clean-cache-behind-link", &files);
+        let (cache_dir, link) = (dir.join("cache"), dir.join("link"));
+        symlink(dir.join("disk"), cache_dir.join("video_download")).unwrap();
+        symlink(dir.join("real"), &link).unwrap();
+        utils::create_video_dir(&cache_dir, "e3b0c44298fc1c1").unwrap();
+
+        let skipped = [&cache_dir, &link].map(|d| clean_cache(d, true, false).map(|r| r.1));
+
+        let left = files.map(|f| dir.join(f).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        let untagged = |d: &std::path::Path| vec![d.join("video_download/20261230123456")];
+        assert_eq!(
+            skipped.map(|r| r.unwrap()),
+            [untagged(&cache_dir), untagged(&link)]
+        );
+        assert_eq!(left, [true, true, true, false]);
     }
 
     #[test]
