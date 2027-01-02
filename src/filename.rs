@@ -77,7 +77,10 @@ pub fn save_without_hint(dir: &Path, name: &str, data: &[u8]) -> std::io::Result
                 return Ok((path, true));
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if std::fs::read(&path).is_ok_and(|existing| existing == data) {
+                // 先看大小，免得把不相干的大文件整个读进内存；也不去读管道之类的
+                let same_size = std::fs::metadata(&path)
+                    .is_ok_and(|m| m.is_file() && m.len() == data.len() as u64);
+                if same_size && std::fs::read(&path).is_ok_and(|existing| existing == data) {
                     return Ok((path, false));
                 }
                 index += 1;
@@ -115,6 +118,27 @@ mod tests {
         assert_eq!(save(".rc", b"y"), (dir.join(".rc (1)"), true));
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_does_not_read_a_pipe() {
+        let dir = std::env::temp_dir().join(format!("pku3b-save-pipe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 同名的是个管道，去读它会一直等下去
+        let made = std::process::Command::new("mkfifo")
+            .arg(dir.join("a.pdf"))
+            .status();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let target = dir.clone();
+        std::thread::spawn(move || tx.send(save_without_hint(&target, "a.pdf", b"").unwrap()));
+        let saved = rx.recv_timeout(std::time::Duration::from_secs(5));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(made.unwrap().success());
+        assert_eq!(saved, Ok((dir.join("a (1).pdf"), true)));
     }
 
     #[test]
