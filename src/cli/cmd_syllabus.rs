@@ -332,7 +332,8 @@ fn is_rate_limited(e: &anyhow::Error) -> bool {
         .any(|e| e.code == "E21")
 }
 
-/// 在补退选列表中查找课程，先查上次所在的页，找不到且 `scan_all` 时再查其余各页
+/// 在补退选列表中查找课程，先查上次所在的页，找不到且 `scan_all` 时再查其余各页。
+/// 有一页打不开时跳过它接着查，都没有再报错，因为课程可能就在那一页。
 #[cfg(feature = "autoelect")]
 async fn find_course<F: Future<Output = anyhow::Result<Vec<SyllabusSupplementCourseData>>>>(
     c: &config::SupplementCourseConfig,
@@ -342,8 +343,17 @@ async fn find_course<F: Future<Output = anyhow::Result<Vec<SyllabusSupplementCou
 ) -> anyhow::Result<Option<SyllabusSupplementCourseData>> {
     let others = (0..total).filter(|&page| scan_all && page != c.page_id);
     let saved = Some(c.page_id).filter(|&page| page < total);
+    let mut failed = None;
     for page in saved.into_iter().chain(others) {
-        let data = fetch(page).await?;
+        let data = match fetch(page).await {
+            Ok(data) => data,
+            Err(e) if failed.is_none() => {
+                failed = Some(e);
+                continue;
+            }
+            // 不止一页打不开，多半是断网或登录失效，不再往下查
+            Err(e) => return Err(e),
+        };
         if let Some(d) = data
             .into_iter()
             .find(|d| d.name == c.name && d.teacher == c.teacher && d.class_id == c.class_id)
@@ -351,7 +361,7 @@ async fn find_course<F: Future<Output = anyhow::Result<Vec<SyllabusSupplementCou
             return Ok(Some(d));
         }
     }
-    Ok(None)
+    failed.map_or(Ok(None), Err)
 }
 
 /// 查询一门课，返回它在补退选列表中的信息和名额是否已满，列表中没有时返回 `None`
@@ -488,13 +498,12 @@ async fn autoelective_loop<R: Future<Output = anyhow::Result<Syllabus>>>(
                             .await?;
                     }
                 }
-                if let Some(e) = query_err.filter(|_| !found_any) {
-                    return Err(e);
-                }
-                if !found_any && !missing.is_empty() {
-                    // 连续几轮都这样就会退出，所以接下来每轮都查遍所有页
+                if !found_any && (query_err.is_some() || !missing.is_empty()) {
+                    // 连续几轮都找不到就会退出，所以接下来每轮都查遍所有页
                     items.iter_mut().for_each(|w| w.misses = 0);
-                    return Err(CourseNotFound(missing.join("、")).into());
+                    return Err(
+                        query_err.unwrap_or_else(|| CourseNotFound(missing.join("、")).into())
+                    );
                 }
                 anyhow::Ok(())
             }
@@ -674,6 +683,25 @@ mod tests {
         assert!(query_course(&mut w, 2, broken).await.is_err());
         // 下一轮不再查所有页，只报告没找到
         assert!(query_course(&mut w, 2, broken).await.unwrap().is_none());
+
+        // 换到了后面的页，中间有一页打不开：跳过那一页接着查
+        let fetched = std::cell::RefCell::new(Vec::new());
+        let broken = |bad: &'static [usize]| {
+            let fetched = &fetched;
+            move |page| async move {
+                fetched.borrow_mut().push(page);
+                anyhow::ensure!(!bad.contains(&page), "status not success");
+                Ok(vec![listed(["B", "C", "D", "A"][page], page, "30/29")])
+            }
+        };
+        w.misses = 0;
+        let found = query_course(&mut w, 4, broken(&[1])).await.unwrap();
+        assert_eq!(found.map(|(data, _)| data.page_id), Some(3));
+        // 不止一页打不开，多半是断网或登录失效，不再往下查
+        (w.misses, w.course.page_id) = (0, 0);
+        fetched.borrow_mut().clear();
+        assert!(query_course(&mut w, 4, broken(&[1, 2])).await.is_err());
+        assert_eq!(*fetched.borrow(), [0, 1, 2]);
 
         let moved = |page| async move { Ok(vec![listed(["B", "A"][page], page, "30/29")]) };
         w.misses = 0;
