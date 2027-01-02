@@ -212,27 +212,22 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
-            let page = |range: std::ops::Range<u32>| format!("{:?}", range.collect::<Vec<_>>());
-            let next = format!("http://{addr}/list?offset=100");
+            let array = |range: std::ops::Range<u32>| format!("{:?}", range.collect::<Vec<_>>());
+            let page = |range| format!(r#"{{"results":{}}}"#, array(range));
             for (path, body) in [
-                (
-                    "/list",
-                    format!(
-                        r#"{{"results":{},"paging":{{"nextPage":"{next}"}}}}"#,
-                        page(0..100)
-                    ),
-                ),
-                // 这一页是满的，却没有给出下一页的地址
-                (
-                    "/list?offset=100",
-                    format!(r#"{{"results":{}}}"#, page(100..200)),
-                ),
-                (
-                    "/list?offset=200",
-                    format!(r#"{{"results":{}}}"#, page(200..203)),
-                ),
+                // 有的条目不给看，所以不满 200 条后面也还有，相邻两页会重复一条
+                ("/list?limit=200&offset=0", page(0..150)),
+                ("/list?limit=200&offset=200", page(149..300)),
+                ("/list?limit=200&offset=400", page(0..0)),
+                // 只有几条时不用再取
+                ("/short?expand=course&limit=200&offset=0", page(0..3)),
+                // 翻页不起作用，再取还是同一页
+                ("/stuck?limit=200&offset=0", page(0..200)),
+                ("/stuck?limit=200&offset=200", page(0..200)),
                 // 不分页的接口直接返回数组
-                ("/plain", page(0..100)),
+                ("/plain?limit=200&offset=0", array(0..100)),
+                // 根本不是列表
+                ("/text?limit=200&offset=0", r#""maintenance""#.to_owned()),
             ] {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut lines = BufReader::new(&stream).lines().map(|l| l.unwrap());
@@ -251,10 +246,13 @@ mod tests {
         let get = |path: &str| {
             let url = format!("http://{addr}{path}");
             let client = &client;
-            async move { client.api_get_all::<u32>(&url).await.unwrap() }
+            async move { client.api_get_all::<u32>(&url).await }
         };
-        assert_eq!(get("/list").await, (0..203).collect::<Vec<_>>());
-        assert_eq!(get("/plain").await, (0..100).collect::<Vec<_>>());
+        assert_eq!(get("/list").await.unwrap(), (0..300).collect::<Vec<_>>());
+        assert_eq!(get("/short?expand=course").await.unwrap(), [0, 1, 2]);
+        assert_eq!(get("/stuck").await.unwrap(), (0..200).collect::<Vec<_>>());
+        assert_eq!(get("/plain").await.unwrap(), (0..100).collect::<Vec<_>>());
+        assert!(get("/text").await.is_err());
         server.join().unwrap();
     }
 
