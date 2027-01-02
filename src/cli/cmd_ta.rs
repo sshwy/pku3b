@@ -514,9 +514,18 @@ async fn ta_hw_down(
     let mp = pbar::new_spinner_on(ctx.multi);
     sp.finish_and_clear();
 
+    let mut total_failed = 0;
     for hw_col in target_hw {
         log::info!("fetching submissions for {}...", hw_col.name);
-        let mut attempts = detail.get_attempts(&hw_col.id).await?;
+        let mut attempts = match detail.get_attempts(&hw_col.id).await {
+            Ok(attempts) => attempts,
+            // 接着下载其它作业
+            Err(e) => {
+                log::error!("{}: {e:#}", hw_col.name);
+                total_failed += 1;
+                continue;
+            }
+        };
         // 在筛选之前编号，这样同一次尝试每次都下载到同一个文件夹
         let attempt_no = number_attempts(&attempts);
         let hw_dir = root.join(crate::filename::sanitize(&hw_col.name));
@@ -625,6 +634,7 @@ async fn ta_hw_down(
         }
         if failed > 0 {
             summary += &format!("，{failed} 个失败");
+            total_failed += failed;
         }
         writeln!(
             std::io::stdout(),
@@ -633,6 +643,10 @@ async fn ta_hw_down(
         )?;
     }
 
+    anyhow::ensure!(
+        total_failed == 0,
+        "有 {total_failed} 个没下载成功，可以重新运行，已下载的会跳过"
+    );
     Ok(())
 }
 
