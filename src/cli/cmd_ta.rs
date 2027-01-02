@@ -1191,13 +1191,16 @@ fn latest_attempt<'a>(
         .iter()
         .filter_map(|r| r.attempt_date.as_deref().map(|d| (r.id.as_str(), d)))
         .collect();
-    attempts.iter().copied().max_by_key(|a| {
-        let date = dates.get(a.attempt_id.as_str()).copied();
-        (date.is_some(), date, attempt_pk(&a.attempt_id))
-    })
+    let date = |a: &ReconcileAttempt| dates.get(a.attempt_id.as_str());
+    // 有一次查不到提交时间，就没法按时间比，都改按 id
+    let all_dated = attempts.iter().all(|a| date(a).is_some());
+    attempts
+        .iter()
+        .copied()
+        .max_by_key(|a| (date(a).filter(|_| all_dated), attempt_pk(&a.attempt_id)))
 }
 
-/// attempt id 形如 `_170599_1`，中间的数字随创建顺序递增，没有提交时间时用来判断先后
+/// attempt id 形如 `_170599_1`，中间的数字随创建顺序递增，提交时间不全时用来判断先后
 fn attempt_pk(attempt_id: &str) -> u64 {
     attempt_id
         .strip_prefix('_')
@@ -1387,9 +1390,13 @@ mod tests {
         let a1 = attempt("_100_1", "u1", "COMPLETED");
         let a2 = attempt("_200_1", "u1", "COMPLETED");
         let attempts = [&a1, &a2];
-        match plan_grade(&attempts, &[]) {
-            Some(GradeTargets::Regrade(a)) => assert_eq!(a.attempt_id, "_200_1"),
-            other => panic!("expected regrade, got {other:?}"),
+        let old = || record("_100_1", Some("2026-12-01T00:00:00Z"));
+        // 只有旧的一次有提交时间时也不能当它是最新的
+        for records in [vec![], vec![old()], vec![old(), record("_200_1", None)]] {
+            match plan_grade(&attempts, &records) {
+                Some(GradeTargets::Regrade(a)) => assert_eq!(a.attempt_id, "_200_1"),
+                other => panic!("expected regrade, got {other:?}"),
+            }
         }
     }
 
