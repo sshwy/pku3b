@@ -1686,7 +1686,7 @@ pub fn get_mime_type(extension: &str) -> &str {
 /// `2026年9月8日 星期二 下午05时14分40秒 CST`（公告）
 fn parse_datetime(d: &str) -> Option<chrono::NaiveDateTime> {
     let re = regex::Regex::new(
-        r"(\d{4})年(\d{1,2})月(\d{1,2})日 星期. (上午|下午)(\d{1,2})[:时](\d{1,2})",
+        r"(\d{4})年(\d{1,2})月(\d{1,2})日 星期. (上午|下午)(\d{1,2})[:时](\d{1,2})(?:分(\d{1,2})秒)?",
     )
     .unwrap();
 
@@ -1696,6 +1696,7 @@ fn parse_datetime(d: &str) -> Option<chrono::NaiveDateTime> {
     let day: u32 = caps[3].parse().ok()?;
     let mut hour: u32 = caps[5].parse().ok()?;
     let minute: u32 = caps[6].parse().ok()?;
+    let second: u32 = caps.get(7).map_or(Ok(0), |s| s.as_str().parse()).ok()?;
 
     // 12-hour clock: 上午12 is midnight, 下午1-11 are 13-23
     match (&caps[4], hour) {
@@ -1706,7 +1707,7 @@ fn parse_datetime(d: &str) -> Option<chrono::NaiveDateTime> {
 
     Some(chrono::NaiveDateTime::new(
         chrono::NaiveDate::from_ymd_opt(year, month, day)?,
-        chrono::NaiveTime::from_hms_opt(hour, minute, 0)?,
+        chrono::NaiveTime::from_hms_opt(hour, minute, second)?,
     ))
 }
 
@@ -2133,12 +2134,12 @@ mod tests {
             at("2026年11月25日 星期三 下午11:59").as_deref(),
             Some("2026-11-25 23:59")
         );
-        // 公告的发布时间
-        assert_eq!(
-            at("2026年9月8日 星期二 下午05时14分40秒 CST").as_deref(),
-            Some("2026-09-08 17:14")
-        );
         assert_eq!(at("无截止日期"), None);
+        // 公告的发布时间精确到秒，同一分钟发的也要分出先后
+        assert_eq!(
+            parse_datetime("2026年9月8日 星期二 下午05时14分40秒 CST").map(|t| t.to_string()),
+            Some("2026-09-08 17:14:40".to_owned())
+        );
     }
 
     #[test]
