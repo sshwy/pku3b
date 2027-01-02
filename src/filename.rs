@@ -44,8 +44,13 @@ fn is_windows_device_name(name: &str) -> bool {
 /// 用了别的名字时提示用户文件在哪。
 pub fn save_new(dir: &Path, name: &str, data: &[u8]) -> std::io::Result<()> {
     let (path, is_new) = save_without_hint(dir, name, data)?;
-    if is_new && path != dir.join(name) {
-        log::warn!("已有同名但内容不同的文件，另存为 {}", path.display());
+    if path != dir.join(name) {
+        let saved = if is_new {
+            "另存为"
+        } else {
+            "之前已另存为"
+        };
+        log::warn!("已有同名但内容不同的文件，{saved} {}", path.display());
     }
     Ok(())
 }
