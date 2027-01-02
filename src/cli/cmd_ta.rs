@@ -601,13 +601,12 @@ async fn ta_hw_down(
             }
 
             for file_id in &file_ids {
-                match download_attempt_file(&b, file_id, &attempt.id, &course_id, &dest_dir).await {
-                    // 保存的路径里有学生的学号和姓名，不写进日志
-                    Ok(Some(_)) => {
+                match download_attempt_file(&b, file_id, attempt, &course_id, &dest_dir).await {
+                    Ok(true) => {
                         downloaded += 1;
                         log::info!("downloaded {file_id} of {}", attempt.user_id);
                     }
-                    Ok(None) => skipped += 1,
+                    Ok(false) => skipped += 1,
                     Err(e) => {
                         failed += 1;
                         log::error!("download failed for {}: {e:#}", attempt.user_id);
@@ -1102,20 +1101,28 @@ fn number_attempts(attempts: &[AttemptRecord]) -> HashMap<String, usize> {
         .collect()
 }
 
-/// 下载一个提交文件到 `dir`，返回保存的路径；已经下载过时返回 `None`
+/// 下载一个提交文件到 `dir`，已经下载过时返回 `false`。
+/// 文件名和路径里有学生的学号和姓名，提示和报错里都不写。
 async fn download_attempt_file(
     b: &Blackboard,
     file_id: &str,
-    attempt_id: &str,
+    attempt: &AttemptRecord,
     course_id: &str,
     dir: &std::path::Path,
-) -> anyhow::Result<Option<std::path::PathBuf>> {
-    let file = b.get_attempt_file(file_id, attempt_id, course_id).await?;
+) -> anyhow::Result<bool> {
+    let file = b.get_attempt_file(file_id, &attempt.id, course_id).await?;
     let name = crate::filename::sanitize(&file.file_name);
     let data = b.download_attempt_file(&file.download_url).await?;
     fs::create_dir_all(dir).await?;
-    crate::filename::save_new(dir, &name, &data)
-        .with_context(|| format!("save {name} to {}", dir.display()))
+    let (path, is_new) =
+        crate::filename::save_without_hint(dir, &name, &data).context("save file")?;
+    if is_new && path != dir.join(&name) {
+        log::warn!(
+            "学生 {} 的文件 {file_id} 和已有的同名文件内容不同，已另存，文件名后加了编号",
+            attempt.user_id
+        );
+    }
+    Ok(is_new)
 }
 
 #[derive(Debug, PartialEq, Eq)]
