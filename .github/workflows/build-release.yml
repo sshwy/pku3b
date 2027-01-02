@@ -159,7 +159,8 @@ jobs:
             echo "Could not read version from ${TAP_REPO} Casks/pku3b.rb"
             exit 1
           fi
-          if [[ "${current_version}" == "${VERSION}" ]]; then
+          # Re-running all jobs rebuilds the asset, so its checksum can change without a new version
+          if [[ "${current_version}" == "${VERSION}" && "${cask_body}" == *"${SHA}"* ]]; then
             echo "Cask is already at ${VERSION}; skipping."
             exit 0
           fi
@@ -177,17 +178,21 @@ jobs:
           }
 
           for attempt in 1 2 3; do
-            open_pr_count="$(gh pr list \
+            open_prs="$(gh pr list \
               --repo "${TAP_REPO}" \
               --state open \
               --limit 100 \
-              --json title,headRefName \
-              --jq "[.[] | select(.title == \"${PR_TITLE}\" or .headRefName == \"${BRANCH}\")] | length")"
-            if [[ "${open_pr_count}" != "0" ]]; then
-              echo "An open pull request already bumps pku3b to ${VERSION}; skipping."
-              exit 0
-            fi
-            # A branch without a PR is left over from a failed attempt and would block the push
+              --json number,title,headRefName \
+              --jq ".[] | select(.title == \"${PR_TITLE}\" or .headRefName == \"${BRANCH}\") | .number")"
+            for pr in ${open_prs}; do
+              pr_diff="$(gh pr diff "${pr}" --repo "${TAP_REPO}")"
+              if [[ "${pr_diff}" == *"${SHA}"* ]]; then
+                echo "Pull request #${pr} already bumps pku3b to ${VERSION}; skipping."
+                exit 0
+              fi
+            done
+            # A leftover branch would block the push. If it has an open PR, that PR has an old
+            # checksum, and deleting the branch closes it.
             gh api --silent -X DELETE "repos/${TAP_REPO}/git/refs/heads/${BRANCH}" 2>/dev/null || true
 
             reset_tap
