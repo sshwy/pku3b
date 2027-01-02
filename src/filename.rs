@@ -40,11 +40,21 @@ fn is_windows_device_name(name: &str) -> bool {
             && matches!(stem.as_bytes()[3], b'1'..=b'9'))
 }
 
-/// 把 `data` 以 `name` 为名存到 `dir`，不覆盖已有文件，返回写入的路径：
+/// 把 `data` 以 `name` 为名存到 `dir`，不覆盖已有文件（见 [`save_without_hint`]），
+/// 用了别的名字时提示用户文件在哪。
+pub fn save_new(dir: &Path, name: &str, data: &[u8]) -> std::io::Result<()> {
+    let (path, is_new) = save_without_hint(dir, name, data)?;
+    if is_new && path != dir.join(name) {
+        log::warn!("已有同名但内容不同的文件，另存为 {}", path.display());
+    }
+    Ok(())
+}
+
+/// 把 `data` 以 `name` 为名存到 `dir`，不覆盖已有文件，返回文件的路径和是否是这次写入的：
 ///
-/// - 同名文件已存在且内容相同时不再写入，返回 `None`；
-/// - 内容不同时依次改用 `name (1).ext`、`name (2).ext`……，并提示用户。
-pub fn save_new(dir: &Path, name: &str, data: &[u8]) -> std::io::Result<Option<PathBuf>> {
+/// - 同名文件已存在且内容相同时不再写入；
+/// - 内容不同时依次改用 `name (1).ext`、`name (2).ext`……
+pub fn save_without_hint(dir: &Path, name: &str, data: &[u8]) -> std::io::Result<(PathBuf, bool)> {
     let (stem, ext) = match name.rfind('.') {
         Some(i) if i > 0 => name.split_at(i),
         _ => (name, ""),
@@ -59,14 +69,11 @@ pub fn save_new(dir: &Path, name: &str, data: &[u8]) -> std::io::Result<Option<P
                     let _ = std::fs::remove_file(&path);
                     return Err(e);
                 }
-                if index > 0 {
-                    log::warn!("已有同名但内容不同的文件，另存为 {}", path.display());
-                }
-                return Ok(Some(path));
+                return Ok((path, true));
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 if std::fs::read(&path).is_ok_and(|existing| existing == data) {
-                    return Ok(None);
+                    return Ok((path, false));
                 }
                 index += 1;
                 path = dir.join(format!("{stem} ({index}){ext}"));
@@ -85,22 +92,22 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pku3b-save-new-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let save = |name: &str, data: &[u8]| save_new(&dir, name, data).unwrap();
+        let save = |name: &str, data: &[u8]| save_without_hint(&dir, name, data).unwrap();
 
-        assert_eq!(save("a.pdf", b"v1"), Some(dir.join("a.pdf")));
+        assert_eq!(save("a.pdf", b"v1"), (dir.join("a.pdf"), true));
         // 重复下载：内容相同，跳过
-        assert_eq!(save("a.pdf", b"v1"), None);
+        assert_eq!(save("a.pdf", b"v1"), (dir.join("a.pdf"), false));
         // 同名但内容不同：另存，原文件不变
-        assert_eq!(save("a.pdf", b"v2"), Some(dir.join("a (1).pdf")));
-        assert_eq!(save("a.pdf", b"v2"), None);
-        assert_eq!(save("a.pdf", b"v3"), Some(dir.join("a (2).pdf")));
+        assert_eq!(save("a.pdf", b"v2"), (dir.join("a (1).pdf"), true));
+        assert_eq!(save("a.pdf", b"v2"), (dir.join("a (1).pdf"), false));
+        assert_eq!(save("a.pdf", b"v3"), (dir.join("a (2).pdf"), true));
         assert_eq!(std::fs::read(dir.join("a.pdf")).unwrap(), b"v1");
         assert_eq!(std::fs::read(dir.join("a (1).pdf")).unwrap(), b"v2");
 
-        assert_eq!(save("noext", b"x"), Some(dir.join("noext")));
-        assert_eq!(save("noext", b"y"), Some(dir.join("noext (1)")));
-        assert_eq!(save(".rc", b"x"), Some(dir.join(".rc")));
-        assert_eq!(save(".rc", b"y"), Some(dir.join(".rc (1)")));
+        assert_eq!(save("noext", b"x"), (dir.join("noext"), true));
+        assert_eq!(save("noext", b"y"), (dir.join("noext (1)"), true));
+        assert_eq!(save(".rc", b"x"), (dir.join(".rc"), true));
+        assert_eq!(save(".rc", b"y"), (dir.join(".rc (1)"), true));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
