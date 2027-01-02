@@ -316,31 +316,41 @@ impl LowLevelClient {
         Ok(data)
     }
 
-    /// 读取 REST API 的整个列表。一次最多返回 200 条，其余的要按 `paging.nextPage` 接着取
+    /// 读取 REST API 的整个列表。
+    ///
+    /// 教学网先取出一页，再去掉不给看的条目。去掉过的话，这一页就不满，也没有
+    /// `paging.nextPage`，但后面可能还有。所以不看 `nextPage`，一直取到几乎没有新的为止。
     pub async fn api_get_all<T: serde::de::DeserializeOwned>(
         &self,
         url: &str,
     ) -> anyhow::Result<Vec<T>> {
+        /// 一页最多 200 条
+        const LIMIT: usize = 200;
+
+        let sep = if url.contains('?') { '&' } else { '?' };
         let mut items = Vec::new();
-        let mut next = Some(url.to_owned());
-        while let Some(page_url) = next {
-            let mut page: serde_json::Value = self.api_get(&page_url).await?;
+        let mut seen = std::collections::HashSet::new();
+        for offset in (0..).step_by(LIMIT) {
+            let mut page: serde_json::Value = self
+                .api_get(&format!("{url}{sep}limit={LIMIT}&offset={offset}"))
+                .await?;
             if page.is_array() {
                 // 有的接口不分页，直接返回数组
                 return Ok(serde_json::from_value(page)?);
             }
-            next = page
-                .pointer("/paging/nextPage")
-                .and_then(|url| url.as_str())
-                .map(convert_uri)
-                .transpose()?;
-            let results: Vec<T> = serde_json::from_value(page["results"].take())?;
-            // 教学网有时明明还有下一页却不给 `nextPage`，所以满页（整百条）时自己接着取
-            let full = !results.is_empty() && results.len().is_multiple_of(100);
-            items.extend(results);
-            if next.is_none() && full {
-                let sep = if url.contains('?') { '&' } else { '?' };
-                next = Some(format!("{url}{sep}offset={}", items.len()));
+            let results = page.get_mut("results").map(serde_json::Value::take);
+            let results: Vec<serde_json::Value> =
+                serde_json::from_value(results.unwrap_or_default())?;
+            let before = items.len();
+            for item in results {
+                // 相邻两页可能重复一条
+                if seen.insert(item.to_string()) {
+                    items.push(serde_json::from_value(item)?);
+                }
+            }
+            // 去掉的再多也不会只剩零星几条，所以这时后面没有了，不用再取
+            if items.len() < before + 20 {
+                break;
             }
         }
         Ok(items)
